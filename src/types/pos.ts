@@ -1,5 +1,3 @@
-import type { Timestamp } from 'firebase/firestore';
-
 export type NavSection =
   | 'dashboard'
   | 'pos'
@@ -21,6 +19,17 @@ export type PaymentMethod = 'Tunai' | 'QRIS' | 'Transfer BCA' | 'Transfer BRI' |
 export type MovementType = 'sale' | 'procurement' | 'adjustment_add' | 'adjustment_sub' | 'damaged' | 'refund';
 export type AccountType = 'Asset' | 'Liability' | 'Equity' | 'Revenue' | 'COGS' | 'Expense';
 export type StaffRole = 'admin' | 'manager' | 'cashier' | 'warehouse' | 'sales';
+
+export interface AuthUser {
+  id: string;
+  username: string;
+  name: string;
+  role: StaffRole;
+  branch: string;
+  permissions: string[];
+  active: boolean;
+  isOwner: boolean;
+}
 
 export const ROLE_DEFAULT_PERMISSIONS: Record<StaffRole, NavSection[]> = {
   admin: [
@@ -53,8 +62,8 @@ export const ROLE_LABELS: Record<StaffRole, string> = {
 export interface BaseDoc {
   id: string;
   ownerId: string;
-  createdAt?: Timestamp | Date | null;
-  updatedAt?: Timestamp | Date | null;
+  createdAt?: string | Date | null;
+  updatedAt?: string | Date | null;
 }
 
 export interface StoreSettings extends BaseDoc {
@@ -277,10 +286,12 @@ export interface JournalEntry extends BaseDoc {
 
 export interface StaffMember extends BaseDoc {
   name: string;
+  username: string;
   email: string;
   role: StaffRole;
   branch: string;
   active: boolean;
+  isOwner?: boolean;
   permissions: string[];
 }
 

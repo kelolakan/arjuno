@@ -10,7 +10,7 @@ export function ReportsView() {
 
   const analytics = useMemo(() => {
     const valid = orders.filter((o) => o.status === 'completed' || o.status === 'partial_refund');
-    const grossSales = valid.reduce((s, o) => s + o.subtotal, 0);
+    const grossSales = valid.reduce((s, o) => s + o.subtotal + o.itemDiscountTotal, 0);
     const totalDiscounts = valid.reduce((s, o) => s + o.itemDiscountTotal + o.orderDiscount + o.couponDiscount, 0);
     const totalRefunds = orders.reduce((s, o) => s + o.refundedAmount, 0);
     const netRevenue = valid.reduce((s, o) => s + (o.grandTotal - o.taxAmount - o.refundedAmount), 0);

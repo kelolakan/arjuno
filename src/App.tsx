@@ -58,7 +58,26 @@ const PREVIEW_ROLES: { value: '' | StaffRole; label: string }[] = [
 ];
 
 function SignInScreen() {
-  const { signInWithGoogle } = usePos();
+  const { login } = usePos();
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [errorMsg, setErrorMsg] = useState('');
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!username.trim() || !password) return;
+    setSubmitting(true);
+    setErrorMsg('');
+    try {
+      await login(username.trim(), password);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Gagal masuk ke sistem.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   return (
     <div className="min-h-screen bg-stone-50 grid grid-cols-1 lg:grid-cols-12">
       <div className="lg:col-span-6 flex flex-col justify-between p-8 sm:p-14 lg:p-16 bg-white border-r border-stone-200">
@@ -70,57 +89,96 @@ function SignInScreen() {
           <PWAInstallButton variant="button" />
         </div>
 
-        <div className="max-w-lg py-10 space-y-6">
-          <div className="space-y-3">
-            <p className="text-xs font-medium text-amber-800">Prigen & Pandaan · Kabupaten Pasuruan</p>
+        <div className="max-w-md w-full py-10 space-y-6">
+          <div className="space-y-2.5">
+            <p className="text-xs font-medium text-amber-800">Distributor &amp; Roastery Kopi Bubuk</p>
             <h1
               className="font-display text-3xl sm:text-4xl font-bold text-stone-900 tracking-tight leading-tight"
               style={{ textWrap: 'balance' }}
             >
-              Sistem POS & Distribusi Kopi Bubuk Terpadu
+              Sistem POS &amp; Distribusi Kopi Bubuk Terpadu
             </h1>
-            <p className="text-sm sm:text-base text-stone-600 leading-relaxed">
-              Kelola kasir toko, Sales Canvas mobile untuk sales lapangan, hak akses multi-role (RBAC), harga bertingkat warkop & agen,
-              stok real-time, Purchase Order petani, hingga Chart of Accounts & Profit & Loss dalam satu aplikasi PWA.
+            <p className="text-sm text-stone-600 leading-relaxed">
+              Masuk menggunakan username dan password akun staf atau admin Anda tanpa perlu login Google.
             </p>
           </div>
 
-          <div className="grid grid-cols-2 gap-x-6 gap-y-2.5 pt-2 border-t border-stone-200 text-xs text-stone-700">
-            <p>01. Kasir POS, Hold & Split Payment</p>
-            <p>02. Mode Mobile Sales Canvas & WA</p>
-            <p>03. RBAC Admin, Kasir, Gudang, Sales</p>
-            <p>04. Purchase Order & Supplier Kopi</p>
-            <p>05. Shift Cash Register & Piutang</p>
-            <p>06. Installable PWA & COA / P&amp;L</p>
-          </div>
+          <form onSubmit={handleSubmit} className="space-y-4">
+            <div className="space-y-1.5">
+              <label htmlFor="login-username" className="block text-xs font-medium text-stone-700">
+                Username
+              </label>
+              <input
+                id="login-username"
+                type="text"
+                autoComplete="username"
+                required
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
+                placeholder="cth: admin, kasir, sales"
+                className="w-full px-3.5 py-2.5 text-sm bg-stone-50 border border-stone-300 rounded-lg focus:outline-none focus:bg-white focus:border-amber-700"
+              />
+            </div>
 
-          <div className="pt-2 flex flex-wrap items-center gap-3">
+            <div className="space-y-1.5">
+              <label htmlFor="login-password" className="block text-xs font-medium text-stone-700">
+                Password
+              </label>
+              <input
+                id="login-password"
+                type="password"
+                autoComplete="current-password"
+                required
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="Masukkan password"
+                className="w-full px-3.5 py-2.5 text-sm bg-stone-50 border border-stone-300 rounded-lg focus:outline-none focus:bg-white focus:border-amber-700"
+              />
+            </div>
+
+            {errorMsg && (
+              <div className="px-3.5 py-2.5 text-xs font-medium text-red-800 bg-red-50 border border-red-200 rounded-lg">
+                {errorMsg}
+              </div>
+            )}
+
             <button
-              type="button"
-              onClick={signInWithGoogle}
-              className="inline-flex items-center justify-center gap-3 px-6 py-3 text-sm font-semibold bg-amber-700 text-white rounded-lg hover:bg-amber-800 transition-colors"
+              type="submit"
+              disabled={submitting}
+              className="w-full inline-flex items-center justify-center gap-2 px-6 py-3 text-sm font-semibold bg-amber-700 text-white rounded-lg hover:bg-amber-800 disabled:opacity-60 transition-colors"
             >
-              Masuk dengan Akun Google
+              {submitting ? 'Memeriksa akun...' : 'Masuk ke ArjunoPOS'}
             </button>
+          </form>
+
+          <div className="p-3.5 bg-stone-50 border border-stone-200 rounded-lg text-xs text-stone-600 space-y-1">
+            <p className="font-semibold text-stone-800">Akun Admin Bawaan (Instalasi Baru):</p>
+            <p>
+              Username: <code className="font-mono font-semibold text-stone-900">admin</code> · Password:{' '}
+              <code className="font-mono font-semibold text-stone-900">admin123</code>
+            </p>
+            <p className="text-[11px] text-stone-500">
+              Segera ubah password di menu Pengaturan &amp; Staf setelah login pertama.
+            </p>
           </div>
         </div>
 
         <p className="text-xs text-stone-500">
-          UD. Kopi Arjuno Prigen · Mata uang Rupiah (IDR) · Sinkronisasi real-time Firebase Firestore
+          ArjunoPOS · Mata uang Rupiah (IDR) · Database SQLite Lokal Ringan
         </p>
       </div>
 
       <div className="hidden lg:block lg:col-span-6 relative bg-stone-900 overflow-hidden">
         <img
           src={COFFEE_IMAGES.houseBlend}
-          alt="Kemasan kopi bubuk distributor Prigen dan Pandaan Pasuruan"
+          alt="Kemasan kopi bubuk distributor"
           referrerPolicy="no-referrer"
           className="w-full h-full object-cover opacity-90"
         />
         <div className="absolute inset-0 bg-gradient-to-t from-stone-950/80 via-stone-950/20 to-transparent flex items-end p-12">
           <div className="max-w-md space-y-2 text-white">
             <p className="font-display text-2xl font-bold leading-snug">
-              Dari Roastery Prigen hingga Warkop & Kafe se-Pasuruan.
+              Dari Roastery hingga Warkop &amp; Kafe Mitra.
             </p>
             <p className="text-sm text-stone-200">
               Cetak struk thermal 80mm, kirim nota WhatsApp langsung dari HP sales lapangan, dan kendalikan HPP setiap kemasan secara presisi.
@@ -256,9 +314,9 @@ function PosShell() {
           <PWAInstallButton variant="sidebar" />
 
           <div className="min-w-0">
-            <p className="text-xs font-medium text-white truncate">{user.displayName || 'Admin Distributor'}</p>
+            <p className="text-xs font-medium text-white truncate">{user.name || 'Admin Distributor'}</p>
             <p className="text-[11px] text-amber-400 truncate">{ROLE_LABELS[effectiveRole]}</p>
-            <p className="text-[11px] text-stone-400 truncate">{user.email}</p>
+            <p className="text-[11px] text-stone-400 truncate">@{user.username}</p>
           </div>
           <button
             type="button"

@@ -1,0 +1,1552 @@
+import express, { type NextFunction, type Request, type Response } from 'express';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  clampStr,
+  createSession,
+  db,
+  deleteDoc,
+  deleteSession,
+  ensureInitialAdmin,
+  genId,
+  genInvoiceCode,
+  getDbPath,
+  getDoc,
+  getUserBySessionToken,
+  hashPassword,
+  listDocs,
+  logAudit,
+  nowIso,
+  putDoc,
+  ROLE_DEFAULT_PERMISSIONS,
+  toPublicUser,
+  verifyPassword,
+  withTransaction,
+  type PublicUser,
+  type UserRow,
+} from './db.ts';
+import { seedDemoData } from './seed.ts';
+
+ensureInitialAdmin();
+
+const app = express();
+app.use(express.json({ limit: '2mb' }));
+
+const SESSION_COOKIE = 'arjunopos_session';
+
+interface AuthedRequest extends Request {
+  user?: PublicUser;
+  sessionToken?: string;
+}
+
+function parseCookies(header?: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!header) return out;
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (key) out[key] = decodeURIComponent(val);
+  }
+  return out;
+}
+
+function setSessionCookie(res: Response, token: string): void {
+  const maxAgeSec = 14 * 24 * 60 * 60;
+  const secureFlag = process.env.NODE_ENV === 'production' && process.env.COOKIE_SECURE === 'true' ? '; Secure' : '';
+  res.setHeader(
+    'Set-Cookie',
+    `${SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSec}${secureFlag}`
+  );
+}
+
+function clearSessionCookie(res: Response): void {
+  res.setHeader('Set-Cookie', `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`);
+}
+
+function extractToken(req: Request): string {
+  const cookies = parseCookies(req.headers.cookie);
+  if (cookies[SESSION_COOKIE]) return cookies[SESSION_COOKIE];
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    return authHeader.slice(7).trim();
+  }
+  return '';
+}
+
+function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
+  const token = extractToken(req);
+  const user = getUserBySessionToken(token);
+  if (!user) {
+    res.status(401).json({ error: 'Sesi tidak valid atau sudah berakhir. Silakan login kembali.' });
+    return;
+  }
+  req.user = user;
+  req.sessionToken = token;
+  next();
+}
+
+function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction): void {
+  if (!req.user || (req.user.role !== 'admin' && !req.user.isOwner)) {
+    res.status(403).json({ error: 'Hanya Admin / Pemilik yang memiliki izin untuk tindakan ini.' });
+    return;
+  }
+  next();
+}
+
+function findAccountByCode(code: string): (Record<string, unknown> & { id: string; balance: number; code: string }) | null {
+  const accounts = listDocs<{ code: string; balance: number }>('accounts', 200);
+  return (accounts.find((a) => a.code === code) as (Record<string, unknown> & { id: string; balance: number; code: string }) | undefined) || null;
+}
+
+function adjustAccountBalance(code: string, delta: number, floorZero = false): void {
+  if (!delta) return;
+  const acc = findAccountByCode(code);
+  if (!acc) return;
+  const nextBal = floorZero ? Math.max(0, (Number(acc.balance) || 0) + delta) : (Number(acc.balance) || 0) + delta;
+  putDoc('accounts', acc.id, { ...acc, balance: Math.round(nextBal) });
+}
+
+function findOpenRegister(): (Record<string, unknown> & { id: string }) | null {
+  const regs = listDocs<{ status: string }>('registers', 50);
+  return regs.find((r) => r.status === 'open') || null;
+}
+
+// --- Health ---
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true, db: path.basename(getDbPath()) });
+});
+
+// --- Auth Endpoints ---
+app.post('/api/auth/login', (req, res) => {
+  const username = clampStr(req.body?.username, 60).toLowerCase();
+  const password = String(req.body?.password ?? '');
+  if (!username || !password) {
+    res.status(400).json({ error: 'Username dan password wajib diisi.' });
+    return;
+  }
+
+  const row = db.prepare('SELECT * FROM users WHERE username = ?').get(username) as UserRow | undefined;
+  if (!row || !verifyPassword(password, row.password_hash)) {
+    res.status(401).json({ error: 'Username atau password salah.' });
+    return;
+  }
+  if (row.active !== 1) {
+    res.status(403).json({ error: 'Akun Anda sedang dinonaktifkan. Hubungi Admin.' });
+    return;
+  }
+
+  const { token } = createSession(row.id);
+  setSessionCookie(res, token);
+  const user = toPublicUser(row);
+  res.json({ user });
+});
+
+app.post('/api/auth/logout', (req: AuthedRequest, res) => {
+  const token = extractToken(req);
+  if (token) deleteSession(token);
+  clearSessionCookie(res);
+  res.json({ ok: true });
+});
+
+app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
+  res.json({ user: req.user });
+});
+
+app.post('/api/auth/change-password', requireAuth, (req: AuthedRequest, res) => {
+  const currentPassword = String(req.body?.currentPassword ?? '');
+  const newPassword = String(req.body?.newPassword ?? '');
+  if (!currentPassword || newPassword.length < 4) {
+    res.status(400).json({ error: 'Password baru minimal 4 karakter.' });
+    return;
+  }
+  const row = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user!.id) as UserRow | undefined;
+  if (!row || !verifyPassword(currentPassword, row.password_hash)) {
+    res.status(400).json({ error: 'Password saat ini tidak sesuai.' });
+    return;
+  }
+  db.prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?').run(
+    hashPassword(newPassword),
+    nowIso(),
+    row.id
+  );
+  logAudit(req.user!, 'UBAH_PASSWORD', 'Pengguna', req.user!.username, 'Mengubah password akun sendiri');
+  res.json({ ok: true });
+});
+
+// --- Bootstrap (All Data) ---
+app.get('/api/bootstrap', requireAuth, (req: AuthedRequest, res) => {
+  const settings = getDoc('settings', 'main');
+  const categories = listDocs('categories', 200);
+  const units = listDocs('units', 200);
+  const products = listDocs('products', 1000);
+  const stockMovements = listDocs('stockMovements', 500);
+  const suppliers = listDocs('suppliers', 300);
+  const procurements = listDocs('procurements', 500);
+  const customers = listDocs('customers', 1000);
+  const coupons = listDocs('coupons', 200);
+  const orders = listDocs('orders', 1000);
+  const registers = listDocs('registers', 200);
+  const taxes = listDocs('taxes', 100);
+  const accounts = listDocs<{ code: string }>('accounts', 200).sort((a, b) => a.code.localeCompare(b.code));
+  const expenses = listDocs('expenses', 500);
+  const salesVisits = listDocs('salesVisits', 500);
+  const auditLogs = listDocs('auditLogs', 300);
+
+  const isAdmin = req.user!.role === 'admin' || req.user!.isOwner;
+  const staffRows = isAdmin
+    ? (db.prepare('SELECT * FROM users ORDER BY is_owner DESC, created_at ASC').all() as unknown as UserRow[])
+    : [];
+  const staff = staffRows.map((r) => {
+    const pub = toPublicUser(r);
+    return {
+      id: pub.id,
+      ownerId: 'local',
+      name: pub.name,
+      username: pub.username,
+      email: pub.username,
+      role: pub.role,
+      branch: pub.branch,
+      active: pub.active,
+      isOwner: pub.isOwner,
+      permissions: pub.permissions,
+      createdAt: pub.createdAt,
+      updatedAt: pub.updatedAt,
+    };
+  });
+
+  res.json({
+    settings,
+    categories,
+    units,
+    products,
+    stockMovements,
+    suppliers,
+    procurements,
+    customers,
+    coupons,
+    orders,
+    registers,
+    taxes,
+    accounts,
+    expenses,
+    staff,
+    salesVisits,
+    auditLogs,
+  });
+});
+
+// --- Demo Seed ---
+app.post('/api/seed', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  seedDemoData(req.user!);
+  res.json({ ok: true });
+});
+
+// --- Settings ---
+app.put('/api/settings', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  const curr: Record<string, unknown> = getDoc<Record<string, unknown>>('settings', 'main') || {};
+  const body = req.body || {};
+  const saved = putDoc('settings', 'main', {
+    ownerId: 'local',
+    storeName: clampStr(body.storeName ?? curr.storeName ?? 'UD. Kopi Arjuno Prigen', 120),
+    tagline: clampStr(body.tagline ?? curr.tagline ?? '', 160),
+    address: clampStr(body.address ?? curr.address ?? '', 240),
+    phone: clampStr(body.phone ?? curr.phone ?? '', 32),
+    npwp: clampStr(body.npwp ?? curr.npwp ?? '', 40),
+    receiptFooter: clampStr(body.receiptFooter ?? curr.receiptFooter ?? '', 240),
+    currency: 'IDR',
+    defaultTaxRate: Math.min(100, Math.max(0, Number(body.defaultTaxRate ?? curr.defaultTaxRate ?? 11) || 0)),
+    taxMode: (body.taxMode ?? curr.taxMode) === 'inclusive' ? 'inclusive' : 'exclusive',
+    pointsPerRupiah: Math.max(1000, Number(body.pointsPerRupiah ?? curr.pointsPerRupiah ?? 10000) || 10000),
+    demoSeeded: Boolean(body.demoSeeded ?? curr.demoSeeded ?? false),
+  });
+  logAudit(req.user!, 'UBAH_PENGATURAN', 'Pengaturan', String(saved.storeName), 'Memperbarui profil & konfigurasi toko');
+  res.json(saved);
+});
+
+// --- Categories ---
+app.post('/api/categories', requireAuth, (req: AuthedRequest, res) => {
+  const b = req.body || {};
+  const id = b.id || genId('cat');
+  const saved = putDoc('categories', id, {
+    ownerId: 'local',
+    name: clampStr(b.name, 80),
+    description: clampStr(b.description, 200),
+  });
+  res.json(saved);
+});
+
+app.delete('/api/categories/:id', requireAuth, (req, res) => {
+  deleteDoc('categories', String(req.params.id));
+  res.json({ ok: true });
+});
+
+// --- Units ---
+app.post('/api/units', requireAuth, (req, res) => {
+  const b = req.body || {};
+  const id = b.id || genId('unit');
+  const saved = putDoc('units', id, {
+    ownerId: 'local',
+    name: clampStr(b.name, 60),
+    symbol: clampStr(b.symbol, 20),
+    groupName: clampStr(b.groupName || 'Berat Kopi', 60),
+    baseGrams: Math.max(1, Number(b.baseGrams) || 1000),
+  });
+  res.json(saved);
+});
+
+app.delete('/api/units/:id', requireAuth, (req, res) => {
+  deleteDoc('units', String(req.params.id));
+  res.json({ ok: true });
+});
+
+// --- Products ---
+app.post('/api/products', requireAuth, (req: AuthedRequest, res) => {
+  const b = req.body || {};
+  const id = b.id || genId('prd');
+  const saved = putDoc('products', id, {
+    ownerId: 'local',
+    sku: clampStr(b.sku, 40),
+    barcode: clampStr(b.barcode, 40),
+    name: clampStr(b.name, 120),
+    categoryId: clampStr(b.categoryId, 60),
+    categoryName: clampStr(b.categoryName, 80),
+    unitId: clampStr(b.unitId, 60),
+    unitSymbol: clampStr(b.unitSymbol, 20),
+    productType: b.productType === 'bundle' ? 'bundle' : 'single',
+    roastLevel: clampStr(b.roastLevel, 40),
+    origin: clampStr(b.origin, 80),
+    purchasePrice: Math.max(0, Math.round(Number(b.purchasePrice) || 0)),
+    retailPrice: Math.max(0, Math.round(Number(b.retailPrice) || 0)),
+    wholesalePrice: Math.max(0, Math.round(Number(b.wholesalePrice) || 0)),
+    resellerPrice: Math.max(0, Math.round(Number(b.resellerPrice) || 0)),
+    stock: Math.max(0, Number(b.stock) || 0),
+    minStock: Math.max(0, Number(b.minStock) || 0),
+    taxRate: Math.min(100, Math.max(0, Number(b.taxRate) || 0)),
+    imageUrl: clampStr(b.imageUrl, 300),
+    isQuickProduct: Boolean(b.isQuickProduct),
+    bundleNote: clampStr(b.bundleNote, 200),
+    active: b.active !== false,
+  });
+  logAudit(req.user!, b.id ? 'UBAH_PRODUK' : 'TAMBAH_PRODUK', 'Inventori', String(saved.name), `SKU ${saved.sku}`);
+  res.json(saved);
+});
+
+app.delete('/api/products/:id', requireAuth, (req: AuthedRequest, res) => {
+  const existing = getDoc<{ name: string }>('products', String(req.params.id));
+  deleteDoc('products', String(req.params.id));
+  if (existing) {
+    logAudit(req.user!, 'HAPUS_PRODUK', 'Inventori', existing.name, `Menghapus produk ${existing.name}`);
+  }
+  res.json({ ok: true });
+});
+
+app.post('/api/products/:id/adjust-stock', requireAuth, (req: AuthedRequest, res) => {
+  const productId = String(req.params.id);
+  const movementType = String(req.body?.movementType || 'adjustment_add');
+  const quantity = Math.max(0, Number(req.body?.quantity) || 0);
+  const note = clampStr(req.body?.note, 240);
+  if (quantity <= 0) {
+    res.status(400).json({ error: 'Jumlah penyesuaian harus lebih dari 0.' });
+    return;
+  }
+
+  const result = withTransaction(() => {
+    const prod = getDoc<{ name: string; stock: number; purchasePrice: number }>('products', productId);
+    if (!prod) return null;
+    const isSub = movementType === 'adjustment_sub' || movementType === 'damaged';
+    const delta = isSub ? -quantity : quantity;
+    const nextStock = Math.max(0, prod.stock + delta);
+    const updated = putDoc('products', productId, { ...prod, stock: nextStock });
+    const refCode = genInvoiceCode('ADJ');
+    putDoc('stockMovements', genId('smv'), {
+      ownerId: 'local',
+      productId,
+      productName: clampStr(prod.name, 120),
+      movementType,
+      quantityChange: delta,
+      previousStock: prod.stock,
+      newStock: nextStock,
+      unitCost: prod.purchasePrice,
+      note: note || `Penyesuaian stok (${movementType})`,
+      referenceCode: refCode,
+      performedBy: req.user!.name,
+    });
+    logAudit(req.user!, 'SESUAIKAN_STOK', 'Inventori', prod.name, `${delta >= 0 ? '+' : ''}${delta} (${prod.stock} -> ${nextStock})`);
+    return updated;
+  });
+
+  if (!result) {
+    res.status(404).json({ error: 'Produk tidak ditemukan.' });
+    return;
+  }
+  res.json(result);
+});
+
+// --- Suppliers ---
+app.post('/api/suppliers', requireAuth, (req, res) => {
+  const b = req.body || {};
+  const id = b.id || genId('sup');
+  const saved = putDoc('suppliers', id, {
+    ownerId: 'local',
+    name: clampStr(b.name, 120),
+    contactPerson: clampStr(b.contactPerson, 80),
+    phone: clampStr(b.phone, 32),
+    address: clampStr(b.address, 240),
+    region: clampStr(b.region, 80),
+    totalPurchased: Math.max(0, Number(b.totalPurchased) || 0),
+    payableBalance: Math.max(0, Number(b.payableBalance) || 0),
+  });
+  res.json(saved);
+});
+
+app.delete('/api/suppliers/:id', requireAuth, (req, res) => {
+  deleteDoc('suppliers', String(req.params.id));
+  res.json({ ok: true });
+});
+
+// --- Procurements ---
+app.post('/api/procurements', requireAuth, (req: AuthedRequest, res) => {
+  const b = req.body || {};
+  const items = Array.isArray(b.items) ? b.items : [];
+  if (items.length === 0) {
+    res.status(400).json({ error: 'Daftar item PO tidak boleh kosong.' });
+    return;
+  }
+
+  const created = withTransaction(() => {
+    const id = genId('po');
+    const code = genInvoiceCode('PO-PRG');
+    const totalCost = items.reduce((s: number, it: { subtotal: number }) => s + (Number(it.subtotal) || 0), 0);
+    const paidAmount = Math.min(totalCost, Math.max(0, Math.round(Number(b.paidAmount) || 0)));
+    const paymentStatus = paidAmount >= totalCost ? 'paid' : paidAmount > 0 ? 'partial' : 'unpaid';
+    const status = b.status === 'received' ? 'received' : b.status === 'draft' ? 'draft' : 'ordered';
+    const supplier = getDoc<{ name: string; totalPurchased: number; payableBalance: number }>('suppliers', String(b.supplierId));
+    const supplierName = clampStr(supplier?.name || b.supplierName || 'Supplier', 120);
+
+    const po = putDoc('procurements', id, {
+      ownerId: 'local',
+      code,
+      supplierId: String(b.supplierId || ''),
+      supplierName,
+      status,
+      paymentStatus,
+      items,
+      totalCost,
+      paidAmount,
+      note: clampStr(b.note, 240),
+    });
+
+    if (status === 'received') {
+      const unpaid = Math.max(0, totalCost - paidAmount);
+      for (const it of items) {
+        const prod = getDoc<{ name: string; stock: number; purchasePrice: number }>('products', String(it.productId));
+        if (prod) {
+          const qty = Math.max(0, Number(it.quantity) || 0);
+          const nextStock = prod.stock + qty;
+          putDoc('products', prod.id, {
+            ...prod,
+            stock: nextStock,
+            purchasePrice: Number(it.unitCost) > 0 ? Math.round(Number(it.unitCost)) : prod.purchasePrice,
+          });
+          putDoc('stockMovements', genId('smv'), {
+            ownerId: 'local',
+            productId: prod.id,
+            productName: prod.name,
+            movementType: 'procurement',
+            quantityChange: qty,
+            previousStock: prod.stock,
+            newStock: nextStock,
+            unitCost: Number(it.unitCost) || prod.purchasePrice,
+            note: `Penerimaan PO ${code} — ${supplierName}`,
+            referenceCode: code,
+            performedBy: req.user!.name,
+          });
+        }
+      }
+      if (supplier) {
+        putDoc('suppliers', supplier.id, {
+          ...supplier,
+          totalPurchased: supplier.totalPurchased + totalCost,
+          payableBalance: supplier.payableBalance + unpaid,
+        });
+      }
+      putDoc('expenses', genId('jrn'), {
+        ownerId: 'local',
+        entryType: 'procurement',
+        referenceCode: code,
+        debitAccount: '1200 Inventory (Persediaan Kopi)',
+        creditAccount: unpaid > 0 ? '2010 Accounts Payable (Hutang Supplier)' : '1020 Bank BCA / QRIS Operasional',
+        category: 'Procurement / Pembelian Stok',
+        description: `Penerimaan stok ${code} — ${supplierName}`,
+        amount: totalCost,
+        paymentMethod: unpaid > 0 ? 'Tempo' : 'Transfer Bank',
+        recordedBy: req.user!.name,
+      });
+      adjustAccountBalance('1200', totalCost);
+      if (paidAmount > 0) adjustAccountBalance('1020', -paidAmount);
+      if (unpaid > 0) adjustAccountBalance('2010', unpaid);
+    }
+
+    logAudit(req.user!, 'BUAT_PO', 'Pembelian', code, `PO ke ${supplierName} senilai Rp${totalCost.toLocaleString('id-ID')}`);
+    return po;
+  });
+
+  res.json(created);
+});
+
+app.post('/api/procurements/:id/receive', requireAuth, (req: AuthedRequest, res) => {
+  const poId = String(req.params.id);
+  const result = withTransaction(() => {
+    const po = getDoc<{
+      code: string;
+      status: string;
+      supplierId: string;
+      supplierName: string;
+      items: { productId: string; quantity: number; unitCost: number }[];
+      totalCost: number;
+      paidAmount: number;
+    }>('procurements', poId);
+    if (!po || po.status === 'received' || po.status === 'cancelled') return null;
+
+    const updated = putDoc('procurements', poId, { ...po, status: 'received' });
+    const unpaid = Math.max(0, po.totalCost - po.paidAmount);
+
+    for (const it of po.items) {
+      const prod = getDoc<{ name: string; stock: number; purchasePrice: number }>('products', it.productId);
+      if (prod) {
+        const nextStock = prod.stock + it.quantity;
+        putDoc('products', prod.id, {
+          ...prod,
+          stock: nextStock,
+          purchasePrice: it.unitCost > 0 ? Math.round(it.unitCost) : prod.purchasePrice,
+        });
+        putDoc('stockMovements', genId('smv'), {
+          ownerId: 'local',
+          productId: prod.id,
+          productName: prod.name,
+          movementType: 'procurement',
+          quantityChange: it.quantity,
+          previousStock: prod.stock,
+          newStock: nextStock,
+          unitCost: it.unitCost || prod.purchasePrice,
+          note: `Penerimaan PO ${po.code} — ${po.supplierName}`,
+          referenceCode: po.code,
+          performedBy: req.user!.name,
+        });
+      }
+    }
+
+    const supplier = getDoc<{ totalPurchased: number; payableBalance: number }>('suppliers', po.supplierId);
+    if (supplier) {
+      putDoc('suppliers', supplier.id, {
+        ...supplier,
+        totalPurchased: supplier.totalPurchased + po.totalCost,
+        payableBalance: supplier.payableBalance + unpaid,
+      });
+    }
+
+    putDoc('expenses', genId('jrn'), {
+      ownerId: 'local',
+      entryType: 'procurement',
+      referenceCode: po.code,
+      debitAccount: '1200 Inventory (Persediaan Kopi)',
+      creditAccount: unpaid > 0 ? '2010 Accounts Payable (Hutang Supplier)' : '1020 Bank BCA / QRIS Operasional',
+      category: 'Procurement / Pembelian Stok',
+      description: `Penerimaan stok ${po.code} — ${po.supplierName}`,
+      amount: po.totalCost,
+      paymentMethod: unpaid > 0 ? 'Tempo' : 'Transfer Bank',
+      recordedBy: req.user!.name,
+    });
+    adjustAccountBalance('1200', po.totalCost);
+    if (po.paidAmount > 0) adjustAccountBalance('1020', -po.paidAmount);
+    if (unpaid > 0) adjustAccountBalance('2010', unpaid);
+
+    logAudit(req.user!, 'TERIMA_PO', 'Pembelian', po.code, `Stok diterima dari ${po.supplierName}`);
+    return updated;
+  });
+
+  if (!result) {
+    res.status(400).json({ error: 'PO tidak ditemukan atau tidak bisa diterima.' });
+    return;
+  }
+  res.json(result);
+});
+
+app.post('/api/procurements/:id/pay', requireAuth, (req: AuthedRequest, res) => {
+  const poId = String(req.params.id);
+  const amount = Math.max(0, Math.round(Number(req.body?.amount) || 0));
+  if (amount <= 0) {
+    res.status(400).json({ error: 'Nominal pembayaran harus lebih dari 0.' });
+    return;
+  }
+  const result = withTransaction(() => {
+    const po = getDoc<{
+      code: string;
+      supplierId: string;
+      supplierName: string;
+      totalCost: number;
+      paidAmount: number;
+    }>('procurements', poId);
+    if (!po) return null;
+
+    const newPaid = Math.min(po.totalCost, po.paidAmount + amount);
+    const actualPay = newPaid - po.paidAmount;
+    const paymentStatus = newPaid >= po.totalCost ? 'paid' : 'partial';
+    const updated = putDoc('procurements', poId, { ...po, paidAmount: newPaid, paymentStatus });
+
+    const supplier = getDoc<{ payableBalance: number }>('suppliers', po.supplierId);
+    if (supplier) {
+      putDoc('suppliers', supplier.id, {
+        ...supplier,
+        payableBalance: Math.max(0, supplier.payableBalance - actualPay),
+      });
+    }
+    adjustAccountBalance('2010', -actualPay, true);
+    adjustAccountBalance('1020', -actualPay);
+    putDoc('expenses', genId('jrn'), {
+      ownerId: 'local',
+      entryType: 'debt_payment',
+      referenceCode: po.code,
+      debitAccount: '2010 Accounts Payable (Hutang Supplier)',
+      creditAccount: '1020 Bank BCA / QRIS Operasional',
+      category: 'Pelunasan Hutang Supplier',
+      description: `Pembayaran PO ${po.code} ke ${po.supplierName}`,
+      amount: actualPay,
+      paymentMethod: 'Transfer Bank',
+      recordedBy: req.user!.name,
+    });
+    logAudit(req.user!, 'BAYAR_PO', 'Pembelian', po.code, `Pembayaran Rp${actualPay.toLocaleString('id-ID')}`);
+    return updated;
+  });
+
+  if (!result) {
+    res.status(404).json({ error: 'PO tidak ditemukan.' });
+    return;
+  }
+  res.json(result);
+});
+
+app.post('/api/procurements/:id/cancel', requireAuth, (req: AuthedRequest, res) => {
+  const poId = String(req.params.id);
+  const po = getDoc<{ code: string; status: string }>('procurements', poId);
+  if (!po || po.status === 'received') {
+    res.status(400).json({ error: 'PO tidak dapat dibatalkan.' });
+    return;
+  }
+  const updated = putDoc('procurements', poId, { ...po, status: 'cancelled' });
+  logAudit(req.user!, 'BATAL_PO', 'Pembelian', po.code, 'PO dibatalkan');
+  res.json(updated);
+});
+
+// --- Customers ---
+app.post('/api/customers', requireAuth, (req, res) => {
+  const b = req.body || {};
+  const id = b.id || genId('cus');
+  const saved = putDoc('customers', id, {
+    ownerId: 'local',
+    name: clampStr(b.name, 120),
+    group: ['umum', 'warkop', 'reseller', 'kafe'].includes(b.group) ? b.group : 'umum',
+    phone: clampStr(b.phone, 32),
+    address: clampStr(b.address, 240),
+    district: clampStr(b.district, 60),
+    points: Math.max(0, Number(b.points) || 0),
+    walletBalance: Math.max(0, Number(b.walletBalance) || 0),
+    totalSpent: Math.max(0, Number(b.totalSpent) || 0),
+    debtBalance: Math.max(0, Number(b.debtBalance) || 0),
+  });
+  res.json(saved);
+});
+
+app.delete('/api/customers/:id', requireAuth, (req, res) => {
+  deleteDoc('customers', String(req.params.id));
+  res.json({ ok: true });
+});
+
+app.post('/api/customers/:id/wallet', requireAuth, (req: AuthedRequest, res) => {
+  const customerId = String(req.params.id);
+  const deltaWallet = Math.round(Number(req.body?.deltaWallet) || 0);
+  const deltaPoints = Math.round(Number(req.body?.deltaPoints) || 0);
+  const note = clampStr(req.body?.note, 200);
+
+  const updated = withTransaction(() => {
+    const cust = getDoc<{ name: string; walletBalance: number; points: number }>('customers', customerId);
+    if (!cust) return null;
+    const saved = putDoc('customers', customerId, {
+      ...cust,
+      walletBalance: Math.max(0, cust.walletBalance + deltaWallet),
+      points: Math.max(0, cust.points + deltaPoints),
+    });
+    logAudit(
+      req.user!,
+      'UBAH_WALLET_POIN',
+      'Pelanggan',
+      cust.name,
+      `${note} (Wallet ${deltaWallet >= 0 ? '+' : ''}${deltaWallet}, Poin ${deltaPoints >= 0 ? '+' : ''}${deltaPoints})`
+    );
+    return saved;
+  });
+
+  if (!updated) {
+    res.status(404).json({ error: 'Pelanggan tidak ditemukan.' });
+    return;
+  }
+  res.json(updated);
+});
+
+// --- Coupons ---
+app.post('/api/coupons', requireAuth, (req, res) => {
+  const b = req.body || {};
+  const id = b.id || genId('cpn');
+  const saved = putDoc('coupons', id, {
+    ownerId: 'local',
+    code: clampStr(String(b.code || '').toUpperCase(), 32),
+    name: clampStr(b.name, 100),
+    discountType: b.discountType === 'fixed' ? 'fixed' : 'percent',
+    value: Math.max(0, Number(b.value) || 0),
+    minPurchase: Math.max(0, Number(b.minPurchase) || 0),
+    maxDiscount: Math.max(0, Number(b.maxDiscount) || 0),
+    usageCount: Math.max(0, Number(b.usageCount) || 0),
+    maxUsage: Math.max(1, Number(b.maxUsage) || 100),
+    active: b.active !== false,
+  });
+  res.json(saved);
+});
+
+app.delete('/api/coupons/:id', requireAuth, (req, res) => {
+  deleteDoc('coupons', String(req.params.id));
+  res.json({ ok: true });
+});
+
+// --- Orders Checkout (Atomic Transaction + Bug Fixes) ---
+app.post('/api/orders/checkout', requireAuth, (req: AuthedRequest, res) => {
+  const input = req.body || {};
+  const rawItems = Array.isArray(input.items) ? input.items : [];
+  if (rawItems.length === 0) {
+    res.status(400).json({ error: 'Keranjang belanja kosong.' });
+    return;
+  }
+
+  const createdOrder = withTransaction(() => {
+    const resumeOrderId = input.resumeOrderId ? String(input.resumeOrderId) : null;
+    const existingHeld = resumeOrderId ? getDoc<{ code: string; status: string }>('orders', resumeOrderId) : null;
+    const orderId = existingHeld ? existingHeld.id : genId('ord');
+    const code = existingHeld ? existingHeld.code : genInvoiceCode('INV-PRG');
+    const holdOnly = Boolean(input.holdOnly);
+
+    const orderItems = rawItems.slice(0, 50).map((ci: {
+      product: { id: string; sku: string; name: string; unitSymbol: string; purchasePrice: number; taxRate: number };
+      quantity: number;
+      unitPrice: number;
+      discount: number;
+    }) => {
+      const freshProd = getDoc<{ sku: string; name: string; unitSymbol: string; purchasePrice: number; taxRate: number }>(
+        'products',
+        ci.product.id
+      );
+      const purchasePrice = freshProd ? freshProd.purchasePrice : Number(ci.product.purchasePrice) || 0;
+      const qty = Math.max(1, Number(ci.quantity) || 1);
+      const unitPrice = Math.max(0, Math.round(Number(ci.unitPrice) || 0));
+      const discount = Math.max(0, Math.round(Number(ci.discount) || 0));
+      return {
+        productId: ci.product.id,
+        sku: freshProd?.sku || ci.product.sku,
+        name: freshProd?.name || ci.product.name,
+        unitSymbol: freshProd?.unitSymbol || ci.product.unitSymbol,
+        quantity: qty,
+        unitPrice,
+        purchasePrice,
+        discount,
+        taxRate: freshProd?.taxRate ?? ci.product.taxRate ?? 0,
+        subtotal: Math.max(0, unitPrice * qty - discount),
+      };
+    });
+
+    const cogsTotal = orderItems.reduce((s: number, it: { purchasePrice: number; quantity: number }) => s + it.purchasePrice * it.quantity, 0);
+    const now = nowIso();
+    const rawPayments = Array.isArray(input.payments) ? input.payments : [];
+    const payments = holdOnly
+      ? []
+      : rawPayments
+          .filter((p: { amount: number }) => Number(p.amount) > 0)
+          .slice(0, 5)
+          .map((p: { method: string; amount: number; note?: string }) => ({
+            method: p.method,
+            amount: Math.round(Number(p.amount) || 0),
+            note: clampStr(p.note || '', 120),
+            paidAt: now,
+          }));
+
+    const grandTotal = Math.max(0, Math.round(Number(input.grandTotal) || 0));
+    const taxAmount = Math.max(0, Math.round(Number(input.taxAmount) || 0));
+    const totalTendered = payments.reduce((s: number, p: { amount: number }) => s + p.amount, 0);
+    const nonDebtPaid = payments
+      .filter((p: { method: string }) => p.method !== 'Tempo / Piutang')
+      .reduce((s: number, p: { amount: number }) => s + p.amount, 0);
+
+    const effectivePaid = holdOnly ? 0 : Math.min(grandTotal, nonDebtPaid);
+    const changeAmount = holdOnly ? 0 : Math.max(0, nonDebtPaid - grandTotal);
+    const dueAmount = holdOnly ? grandTotal : Math.max(0, grandTotal - effectivePaid);
+    const paymentStatus = holdOnly ? 'unpaid' : dueAmount <= 0 ? 'paid' : effectivePaid > 0 ? 'partial' : 'unpaid';
+    const status = holdOnly ? 'hold' : 'completed';
+
+    const openReg = findOpenRegister();
+    const customerId = input.customer?.id ? String(input.customer.id) : '';
+    const freshCustomer = customerId
+      ? getDoc<{ name: string; address: string; points: number; walletBalance: number; totalSpent: number; debtBalance: number }>(
+          'customers',
+          customerId
+        )
+      : null;
+
+    const orderPayload = {
+      ownerId: 'local',
+      code,
+      orderType: input.orderType || 'pickup',
+      status,
+      paymentStatus,
+      customerId,
+      customerName: clampStr(freshCustomer?.name || input.customer?.name || 'Pelanggan Umum', 120),
+      customerGroup: input.customerGroup || 'umum',
+      items: orderItems,
+      subtotal: Math.round(Number(input.subtotal) || 0),
+      itemDiscountTotal: Math.round(Number(input.itemDiscountTotal) || 0),
+      orderDiscount: Math.round(Number(input.orderDiscount) || 0),
+      couponCode: clampStr(input.coupon?.code || '', 32),
+      couponDiscount: Math.round(Number(input.couponDiscount) || 0),
+      taxAmount,
+      shippingFee: Math.round(Number(input.shippingFee) || 0),
+      grandTotal,
+      cogsTotal: Math.round(cogsTotal),
+      paidAmount: Math.round(effectivePaid),
+      changeAmount: Math.round(changeAmount),
+      dueAmount: Math.round(dueAmount),
+      refundedAmount: 0,
+      payments,
+      registerId: openReg?.id || '',
+      cashierName: req.user!.name,
+      deliveryAddress: clampStr(input.deliveryAddress || freshCustomer?.address || '', 240),
+      note: clampStr(
+        input.note || (totalTendered > grandTotal ? `Bayar Rp${totalTendered.toLocaleString('id-ID')}` : ''),
+        240
+      ),
+    };
+
+    // Always write full updated payload (fixes held-order resume losing edited items/totals!)
+    const savedOrder = putDoc('orders', orderId, orderPayload);
+
+    if (!holdOnly) {
+      // 1. Atomic stock deduction & movements
+      for (const item of orderItems) {
+        const prod = getDoc<{ name: string; stock: number; purchasePrice: number }>('products', item.productId);
+        if (prod) {
+          const nextStock = Math.max(0, prod.stock - item.quantity);
+          putDoc('products', prod.id, { ...prod, stock: nextStock });
+          putDoc('stockMovements', genId('smv'), {
+            ownerId: 'local',
+            productId: prod.id,
+            productName: clampStr(prod.name, 120),
+            movementType: 'sale',
+            quantityChange: -item.quantity,
+            previousStock: prod.stock,
+            newStock: nextStock,
+            unitCost: prod.purchasePrice,
+            note: `Penjualan POS ${code}`,
+            referenceCode: code,
+            performedBy: req.user!.name,
+          });
+        }
+      }
+
+      // 2. Coupon usage
+      if (input.coupon?.id) {
+        const freshCpn = getDoc<{ usageCount: number }>('coupons', String(input.coupon.id));
+        if (freshCpn) {
+          putDoc('coupons', freshCpn.id, { ...freshCpn, usageCount: freshCpn.usageCount + 1 });
+        }
+      }
+
+      // 3. Customer loyalty, wallet, totalSpent & debtBalance
+      const walletUsed = payments
+        .filter((p: { method: string }) => p.method === 'Deposit Wallet')
+        .reduce((s: number, p: { amount: number }) => s + p.amount, 0);
+
+      if (freshCustomer) {
+        const settings = getDoc<{ pointsPerRupiah?: number }>('settings', 'main');
+        const pointsDivisor = Math.max(1000, Number(settings?.pointsPerRupiah) || 10000);
+        const earnedPoints = Math.floor(grandTotal / pointsDivisor);
+        putDoc('customers', freshCustomer.id, {
+          ...freshCustomer,
+          points: freshCustomer.points + earnedPoints,
+          walletBalance: Math.max(0, freshCustomer.walletBalance - walletUsed),
+          totalSpent: freshCustomer.totalSpent + grandTotal,
+          debtBalance: freshCustomer.debtBalance + dueAmount,
+        });
+      }
+
+      // 4. Cash Register (FIX: Deposit Wallet excluded from nonCashReceived!)
+      const cashReceived = Math.max(
+        0,
+        payments
+          .filter((p: { method: string }) => p.method === 'Tunai')
+          .reduce((s: number, p: { amount: number }) => s + p.amount, 0) - changeAmount
+      );
+      const nonCashReceived = payments
+        .filter((p: { method: string }) => p.method !== 'Tunai' && p.method !== 'Tempo / Piutang' && p.method !== 'Deposit Wallet')
+        .reduce((s: number, p: { amount: number }) => s + p.amount, 0);
+
+      if (openReg) {
+        const reg = openReg as Record<string, unknown> & {
+          id: string;
+          openingBalance: number;
+          cashSales: number;
+          nonCashSales: number;
+          cashIn: number;
+          cashOut: number;
+          movements: unknown[];
+        };
+        const nextCashSales = (Number(reg.cashSales) || 0) + cashReceived;
+        const nextNonCashSales = (Number(reg.nonCashSales) || 0) + nonCashReceived;
+        const nextExpected =
+          (Number(reg.openingBalance) || 0) + nextCashSales + (Number(reg.cashIn) || 0) - (Number(reg.cashOut) || 0);
+        const existingMovs = Array.isArray(reg.movements) ? reg.movements : [];
+        const nextMovements = [
+          ...existingMovs,
+          ...(cashReceived > 0
+            ? [{ id: genId('rm'), type: 'sale_cash', amount: cashReceived, note: `Penjualan ${code} (Tunai)`, timestamp: now }]
+            : []),
+          ...(nonCashReceived > 0
+            ? [{ id: genId('rm'), type: 'sale_noncash', amount: nonCashReceived, note: `Penjualan ${code} (Non-Tunai)`, timestamp: now }]
+            : []),
+        ].slice(-100);
+
+        putDoc('registers', reg.id, {
+          ...reg,
+          cashSales: nextCashSales,
+          nonCashSales: nextNonCashSales,
+          expectedBalance: nextExpected,
+          movements: nextMovements,
+        });
+      }
+
+      // 5. Accounting Journal & COA (FIX: Revenue excludes tax; Deposit Wallet does not inflate Bank)
+      const netRevenue = Math.max(0, grandTotal - taxAmount);
+      putDoc('expenses', genId('jrn'), {
+        ownerId: 'local',
+        entryType: 'sales_revenue',
+        referenceCode: code,
+        debitAccount:
+          dueAmount > 0
+            ? '1100 Accounts Receivable (Piutang)'
+            : cashReceived >= nonCashReceived
+            ? '1010 Cash on Hand (Kas Prigen)'
+            : '1020 Bank BCA / QRIS Operasional',
+        creditAccount: '4010 Sales Revenue (Penjualan Kopi)',
+        category: 'Sales Revenue',
+        description: `Penjualan ${code} — ${orderPayload.customerName} (${orderItems.length} item)`,
+        amount: netRevenue,
+        paymentMethod: payments.map((p: { method: string }) => p.method).join(' + ') || 'Tempo',
+        recordedBy: req.user!.name,
+      });
+
+      if (cashReceived > 0) adjustAccountBalance('1010', cashReceived);
+      if (nonCashReceived > 0) adjustAccountBalance('1020', nonCashReceived);
+      if (dueAmount > 0) adjustAccountBalance('1100', dueAmount);
+      if (cogsTotal > 0) adjustAccountBalance('1200', -cogsTotal, true);
+      if (netRevenue > 0) adjustAccountBalance('4010', netRevenue);
+      if (cogsTotal > 0) adjustAccountBalance('5010', cogsTotal);
+      if (taxAmount > 0) adjustAccountBalance('2100', taxAmount);
+    }
+
+    logAudit(
+      req.user!,
+      holdOnly ? 'HOLD_ORDER' : 'CHECKOUT_POS',
+      'Kasir POS',
+      code,
+      `${holdOnly ? 'Ditahan' : 'Transaksi selesai'} senilai Rp${grandTotal.toLocaleString('id-ID')} (${orderPayload.customerName})`
+    );
+
+    return savedOrder;
+  });
+
+  res.json(createdOrder);
+});
+
+app.post('/api/orders/:id/payment', requireAuth, (req: AuthedRequest, res) => {
+  const orderId = String(req.params.id);
+  const method = String(req.body?.method || 'Tunai');
+  const amount = Math.max(0, Math.round(Number(req.body?.amount) || 0));
+  const note = clampStr(req.body?.note || 'Pelunasan piutang', 120);
+  if (amount <= 0) {
+    res.status(400).json({ error: 'Nominal pembayaran harus lebih dari 0.' });
+    return;
+  }
+
+  const updated = withTransaction(() => {
+    const order = getDoc<{
+      code: string;
+      customerId: string;
+      customerName: string;
+      grandTotal: number;
+      paidAmount: number;
+      dueAmount: number;
+      payments: { method: string; amount: number; note: string; paidAt: string }[];
+    }>('orders', orderId);
+    if (!order || order.dueAmount <= 0) return null;
+
+    const pay = Math.min(order.dueAmount, amount);
+    const newPaid = order.paidAmount + pay;
+    const newDue = Math.max(0, order.dueAmount - pay);
+    const paymentStatus = newDue <= 0 ? 'paid' : 'partial';
+    const now = nowIso();
+    const nextPayments = [...(order.payments || []), { method, amount: pay, note, paidAt: now }];
+
+    const saved = putDoc('orders', orderId, {
+      ...order,
+      paidAmount: newPaid,
+      dueAmount: newDue,
+      paymentStatus,
+      payments: nextPayments,
+    });
+
+    if (order.customerId) {
+      const cust = getDoc<{ debtBalance: number }>('customers', order.customerId);
+      if (cust) {
+        putDoc('customers', cust.id, { ...cust, debtBalance: Math.max(0, cust.debtBalance - pay) });
+      }
+    }
+
+    const openReg = findOpenRegister();
+    if (openReg && method === 'Tunai') {
+      const reg = openReg as Record<string, unknown> & {
+        id: string;
+        openingBalance: number;
+        cashSales: number;
+        cashIn: number;
+        cashOut: number;
+        movements: unknown[];
+      };
+      const nextCash = (Number(reg.cashSales) || 0) + pay;
+      putDoc('registers', reg.id, {
+        ...reg,
+        cashSales: nextCash,
+        expectedBalance: (Number(reg.openingBalance) || 0) + nextCash + (Number(reg.cashIn) || 0) - (Number(reg.cashOut) || 0),
+        movements: [
+          ...(Array.isArray(reg.movements) ? reg.movements : []),
+          { id: genId('rm'), type: 'sale_cash', amount: pay, note: `Pelunasan ${order.code}`, timestamp: now },
+        ].slice(-100),
+      });
+    }
+
+    putDoc('expenses', genId('jrn'), {
+      ownerId: 'local',
+      entryType: 'debt_payment',
+      referenceCode: order.code,
+      debitAccount: method === 'Tunai' ? '1010 Cash on Hand (Kas Prigen)' : '1020 Bank BCA / QRIS Operasional',
+      creditAccount: '1100 Accounts Receivable (Piutang)',
+      category: 'Pelunasan Piutang Pelanggan',
+      description: `Cicilan/Pelunasan ${order.code} — ${order.customerName}`,
+      amount: pay,
+      paymentMethod: method,
+      recordedBy: req.user!.name,
+    });
+
+    adjustAccountBalance('1100', -pay, true);
+    adjustAccountBalance(method === 'Tunai' ? '1010' : '1020', pay);
+
+    logAudit(req.user!, 'PELUNASAN_PIUTANG', 'Pesanan', order.code, `Terima Rp${pay.toLocaleString('id-ID')} (${method})`);
+    return saved;
+  });
+
+  if (!updated) {
+    res.status(400).json({ error: 'Pesanan tidak ditemukan atau sudah lunas.' });
+    return;
+  }
+  res.json(updated);
+});
+
+app.post('/api/orders/:id/refund', requireAuth, (req: AuthedRequest, res) => {
+  const orderId = String(req.params.id);
+  const refundAmount = Math.max(0, Math.round(Number(req.body?.refundAmount) || 0));
+  const restock = Boolean(req.body?.restock);
+  const reason = clampStr(req.body?.reason || 'Retur / Refund', 160);
+  if (refundAmount <= 0) {
+    res.status(400).json({ error: 'Nominal refund harus lebih dari 0.' });
+    return;
+  }
+
+  const updated = withTransaction(() => {
+    const order = getDoc<{
+      code: string;
+      status: string;
+      customerId: string;
+      customerName: string;
+      grandTotal: number;
+      cogsTotal: number;
+      paidAmount: number;
+      dueAmount: number;
+      refundedAmount: number;
+      note: string;
+      items: { productId: string; quantity: number }[];
+    }>('orders', orderId);
+    if (!order || order.status === 'refunded') return null;
+
+    const maxRefundable = Math.max(0, order.grandTotal - order.refundedAmount);
+    const actualRefund = Math.min(maxRefundable, refundAmount);
+    if (actualRefund <= 0) return null;
+
+    const totalRefund = order.refundedAmount + actualRefund;
+    const isFull = totalRefund >= order.grandTotal;
+    // Reduce remaining dueAmount first, then refund cash for the paid portion
+    const debtReduced = Math.min(order.dueAmount, actualRefund);
+    const cashReturned = Math.max(0, actualRefund - debtReduced);
+    const nextDue = Math.max(0, order.dueAmount - debtReduced);
+    const nextPaymentStatus = nextDue <= 0 ? (order.paidAmount > 0 ? 'paid' : 'unpaid') : 'partial';
+
+    const saved = putDoc('orders', orderId, {
+      ...order,
+      status: isFull ? 'refunded' : 'partial_refund',
+      refundedAmount: totalRefund,
+      dueAmount: nextDue,
+      paymentStatus: nextPaymentStatus,
+      note: clampStr(`${order.note ? order.note + ' | ' : ''}Refund: ${reason}`, 240),
+    });
+
+    // Reverse customer debt & totalSpent
+    if (order.customerId) {
+      const cust = getDoc<{ debtBalance: number; totalSpent: number }>('customers', order.customerId);
+      if (cust) {
+        putDoc('customers', cust.id, {
+          ...cust,
+          debtBalance: Math.max(0, cust.debtBalance - debtReduced),
+          totalSpent: Math.max(0, cust.totalSpent - actualRefund),
+        });
+      }
+    }
+
+    // Restock items if requested on full refund
+    if (restock && isFull) {
+      for (const item of order.items) {
+        const prod = getDoc<{ name: string; stock: number; purchasePrice: number }>('products', item.productId);
+        if (prod) {
+          const nextStock = prod.stock + item.quantity;
+          putDoc('products', prod.id, { ...prod, stock: nextStock });
+          putDoc('stockMovements', genId('smv'), {
+            ownerId: 'local',
+            productId: prod.id,
+            productName: clampStr(prod.name, 120),
+            movementType: 'refund',
+            quantityChange: item.quantity,
+            previousStock: prod.stock,
+            newStock: nextStock,
+            unitCost: prod.purchasePrice,
+            note: `Retur/Refund ${order.code}: ${reason}`,
+            referenceCode: order.code,
+            performedBy: req.user!.name,
+          });
+        }
+      }
+      if (order.cogsTotal > 0) {
+        adjustAccountBalance('1200', order.cogsTotal);
+        adjustAccountBalance('5010', -order.cogsTotal, true);
+      }
+    }
+
+    // Reverse COA & open register
+    adjustAccountBalance('4010', -actualRefund, true);
+    if (debtReduced > 0) adjustAccountBalance('1100', -debtReduced, true);
+    if (cashReturned > 0) {
+      adjustAccountBalance('1010', -cashReturned);
+      const openReg = findOpenRegister();
+      if (openReg) {
+        const reg = openReg as Record<string, unknown> & {
+          id: string;
+          openingBalance: number;
+          cashSales: number;
+          cashIn: number;
+          cashOut: number;
+          movements: unknown[];
+        };
+        const nextCashOut = (Number(reg.cashOut) || 0) + cashReturned;
+        putDoc('registers', reg.id, {
+          ...reg,
+          cashOut: nextCashOut,
+          expectedBalance: (Number(reg.openingBalance) || 0) + (Number(reg.cashSales) || 0) + (Number(reg.cashIn) || 0) - nextCashOut,
+          movements: [
+            ...(Array.isArray(reg.movements) ? reg.movements : []),
+            { id: genId('rm'), type: 'cash_out', amount: cashReturned, note: `Refund ${order.code}`, timestamp: nowIso() },
+          ].slice(-100),
+        });
+      }
+    }
+
+    putDoc('expenses', genId('jrn'), {
+      ownerId: 'local',
+      entryType: 'cash_adjustment',
+      referenceCode: order.code,
+      debitAccount: '4010 Sales Revenue (Penjualan Kopi)',
+      creditAccount: debtReduced > 0 && cashReturned === 0 ? '1100 Accounts Receivable (Piutang)' : '1010 Cash on Hand (Kas Prigen)',
+      category: 'Retur / Refund Penjualan',
+      description: `Refund ${order.code} — ${order.customerName} (${reason})`,
+      amount: actualRefund,
+      paymentMethod: cashReturned > 0 ? 'Tunai' : 'Potong Piutang',
+      recordedBy: req.user!.name,
+    });
+
+    logAudit(
+      req.user!,
+      'REFUND_ORDER',
+      'Pesanan',
+      order.code,
+      `Refund Rp${actualRefund.toLocaleString('id-ID')} (${restock && isFull ? 'Stok dikembalikan' : 'Tanpa retur stok'})`
+    );
+    return saved;
+  });
+
+  if (!updated) {
+    res.status(400).json({ error: 'Pesanan tidak dapat di-refund.' });
+    return;
+  }
+  res.json(updated);
+});
+
+app.delete('/api/orders/:id', requireAuth, (req, res) => {
+  const order = getDoc<{ status: string }>('orders', String(req.params.id));
+  if (!order || order.status !== 'hold') {
+    res.status(400).json({ error: 'Hanya pesanan berstatus Hold yang dapat dihapus.' });
+    return;
+  }
+  deleteDoc('orders', String(req.params.id));
+  res.json({ ok: true });
+});
+
+// --- Cash Registers ---
+app.post('/api/registers/open', requireAuth, (req: AuthedRequest, res) => {
+  const b = req.body || {};
+  const openingBalance = Math.max(0, Math.round(Number(b.openingBalance) || 0));
+  const saved = putDoc('registers', genId('reg'), {
+    ownerId: 'local',
+    name: clampStr(b.name || 'Shift Kasir', 80),
+    branch: clampStr(b.branch || req.user!.branch || 'Prigen (Pusat)', 60),
+    status: 'open',
+    cashierName: req.user!.name,
+    openingBalance,
+    cashSales: 0,
+    nonCashSales: 0,
+    cashIn: 0,
+    cashOut: 0,
+    expectedBalance: openingBalance,
+    closingBalance: 0,
+    discrepancy: 0,
+    note: clampStr(b.note, 240),
+    movements: [],
+  });
+  logAudit(req.user!, 'BUKA_SHIFT_KASIR', 'Cash Register', String(saved.name), `Modal awal Rp${openingBalance.toLocaleString('id-ID')}`);
+  res.json(saved);
+});
+
+app.post('/api/registers/:id/movement', requireAuth, (req: AuthedRequest, res) => {
+  const regId = String(req.params.id);
+  const type = req.body?.type === 'cash_out' ? 'cash_out' : 'cash_in';
+  const amount = Math.max(0, Math.round(Number(req.body?.amount) || 0));
+  const note = clampStr(req.body?.note, 140);
+  if (amount <= 0) {
+    res.status(400).json({ error: 'Nominal harus lebih dari 0.' });
+    return;
+  }
+
+  const updated = withTransaction(() => {
+    const reg = getDoc<{
+      name: string;
+      status: string;
+      openingBalance: number;
+      cashSales: number;
+      cashIn: number;
+      cashOut: number;
+      movements: unknown[];
+    }>('registers', regId);
+    if (!reg || reg.status !== 'open') return null;
+
+    const nextCashIn = reg.cashIn + (type === 'cash_in' ? amount : 0);
+    const nextCashOut = reg.cashOut + (type === 'cash_out' ? amount : 0);
+    const nextExpected = reg.openingBalance + reg.cashSales + nextCashIn - nextCashOut;
+    const saved = putDoc('registers', regId, {
+      ...reg,
+      cashIn: nextCashIn,
+      cashOut: nextCashOut,
+      expectedBalance: nextExpected,
+      movements: [
+        ...(Array.isArray(reg.movements) ? reg.movements : []),
+        { id: genId('rm'), type, amount, note, timestamp: nowIso() },
+      ].slice(-100),
+    });
+    logAudit(req.user!, type === 'cash_in' ? 'CASH_IN' : 'CASH_OUT', 'Cash Register', reg.name, `Rp${amount.toLocaleString('id-ID')} — ${note}`);
+    return saved;
+  });
+
+  if (!updated) {
+    res.status(400).json({ error: 'Shift kasir tidak ditemukan atau sudah ditutup.' });
+    return;
+  }
+  res.json(updated);
+});
+
+app.post('/api/registers/:id/close', requireAuth, (req: AuthedRequest, res) => {
+  const regId = String(req.params.id);
+  const closingBalance = Math.max(0, Math.round(Number(req.body?.closingBalance) || 0));
+  const note = clampStr(req.body?.note, 240);
+
+  const updated = withTransaction(() => {
+    const reg = getDoc<{
+      name: string;
+      status: string;
+      openingBalance: number;
+      cashSales: number;
+      cashIn: number;
+      cashOut: number;
+      note: string;
+    }>('registers', regId);
+    if (!reg || reg.status !== 'open') return null;
+
+    const expected = reg.openingBalance + reg.cashSales + reg.cashIn - reg.cashOut;
+    const discrepancy = closingBalance - expected;
+    const saved = putDoc('registers', regId, {
+      ...reg,
+      status: 'closed',
+      expectedBalance: expected,
+      closingBalance,
+      discrepancy,
+      note: note || reg.note,
+    });
+    logAudit(
+      req.user!,
+      'TUTUP_SHIFT_KASIR',
+      'Cash Register',
+      reg.name,
+      `Saldo fisik Rp${closingBalance.toLocaleString('id-ID')} (Selisih Rp${discrepancy.toLocaleString('id-ID')})`
+    );
+    return saved;
+  });
+
+  if (!updated) {
+    res.status(400).json({ error: 'Shift kasir tidak ditemukan atau sudah ditutup.' });
+    return;
+  }
+  res.json(updated);
+});
+
+// --- Taxes & Accounts & Expenses ---
+app.post('/api/taxes', requireAuth, requireAdmin, (req, res) => {
+  const b = req.body || {};
+  const id = b.id || genId('tax');
+  const saved = putDoc('taxes', id, {
+    ownerId: 'local',
+    name: clampStr(b.name, 80),
+    rate: Math.min(100, Math.max(0, Number(b.rate) || 0)),
+    taxType: b.taxType === 'inclusive' ? 'inclusive' : 'exclusive',
+    active: b.active !== false,
+  });
+  res.json(saved);
+});
+
+app.delete('/api/taxes/:id', requireAuth, requireAdmin, (req, res) => {
+  deleteDoc('taxes', String(req.params.id));
+  res.json({ ok: true });
+});
+
+app.post('/api/accounts', requireAuth, requireAdmin, (req, res) => {
+  const b = req.body || {};
+  const id = b.id || genId('acc');
+  const saved = putDoc('accounts', id, {
+    ownerId: 'local',
+    code: clampStr(b.code, 20),
+    name: clampStr(b.name, 100),
+    accountType: b.accountType || 'Expense',
+    balance: Math.round(Number(b.balance) || 0),
+  });
+  res.json(saved);
+});
+
+app.delete('/api/accounts/:id', requireAuth, requireAdmin, (req, res) => {
+  deleteDoc('accounts', String(req.params.id));
+  res.json({ ok: true });
+});
+
+app.post('/api/expenses', requireAuth, (req: AuthedRequest, res) => {
+  const b = req.body || {};
+  const amount = Math.max(0, Math.round(Number(b.amount) || 0));
+  if (amount <= 0) {
+    res.status(400).json({ error: 'Nominal pengeluaran harus lebih dari 0.' });
+    return;
+  }
+
+  const saved = withTransaction(() => {
+    const id = genId('exp');
+    const refCode = genInvoiceCode('EXP');
+    const debitAccount = clampStr(b.debitAccount, 80);
+    const creditAccount = clampStr(b.creditAccount, 80);
+
+    const entry = putDoc('expenses', id, {
+      ownerId: 'local',
+      entryType: 'expense',
+      referenceCode: refCode,
+      debitAccount,
+      creditAccount,
+      category: clampStr(b.category, 80),
+      description: clampStr(b.description, 240),
+      amount,
+      paymentMethod: clampStr(b.paymentMethod, 40),
+      recordedBy: req.user!.name,
+    });
+
+    const accounts = listDocs<{ code: string; balance: number }>('accounts', 200);
+    const debitAcc = accounts.find((a) => debitAccount.startsWith(a.code));
+    if (debitAcc) putDoc('accounts', debitAcc.id, { ...debitAcc, balance: debitAcc.balance + amount });
+    const creditAcc = accounts.find((a) => creditAccount.startsWith(a.code));
+    if (creditAcc) putDoc('accounts', creditAcc.id, { ...creditAcc, balance: creditAcc.balance - amount });
+
+    logAudit(req.user!, 'CATAT_EXPENSE', 'Akuntansi', refCode, `${entry.category} senilai Rp${amount.toLocaleString('id-ID')}`);
+    return entry;
+  });
+
+  res.json(saved);
+});
+
+// --- Staff Management (Username + Password) ---
+app.post('/api/staff', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  const b = req.body || {};
+  const id = b.id ? String(b.id) : genId('usr');
+  const name = clampStr(b.name, 100);
+  const rawUsername = clampStr(b.username || b.email, 60).toLowerCase();
+  const password = String(b.password ?? '');
+  const role: PublicUser['role'] = ['admin', 'manager', 'cashier', 'warehouse', 'sales'].includes(b.role)
+    ? b.role
+    : 'cashier';
+  const branch = clampStr(b.branch || 'Prigen (Pusat)', 60);
+  const active = b.active !== false;
+  const permissions = Array.isArray(b.permissions) && b.permissions.length > 0 ? b.permissions.slice(0, 15) : ROLE_DEFAULT_PERMISSIONS[role];
+
+  if (!name || !rawUsername) {
+    res.status(400).json({ error: 'Nama lengkap dan username wajib diisi.' });
+    return;
+  }
+  if (!/^[a-z0-9._-]{3,40}$/.test(rawUsername)) {
+    res.status(400).json({ error: 'Username harus 3-40 karakter (huruf kecil, angka, titik, garis bawah, atau strip).' });
+    return;
+  }
+
+  const now = nowIso();
+  const existing = db.prepare('SELECT * FROM users WHERE id = ?').get(id) as UserRow | undefined;
+
+  if (existing) {
+    // Prevent deactivating own account
+    if (existing.id === req.user!.id && !active) {
+      res.status(400).json({ error: 'Tidak dapat menonaktifkan akun yang sedang dipakai.' });
+      return;
+    }
+    const conflict = db.prepare('SELECT id FROM users WHERE username = ? AND id != ?').get(rawUsername, id);
+    if (conflict) {
+      res.status(409).json({ error: `Username "${rawUsername}" sudah digunakan.` });
+      return;
+    }
+    if (password && password.length < 4) {
+      res.status(400).json({ error: 'Password minimal 4 karakter.' });
+      return;
+    }
+    const nextHash = password ? hashPassword(password) : existing.password_hash;
+    db.prepare(
+      `UPDATE users SET username = ?, password_hash = ?, name = ?, role = ?, branch = ?, permissions = ?, active = ?, updated_at = ?
+       WHERE id = ?`
+    ).run(rawUsername, nextHash, name, role, branch, JSON.stringify(permissions), active ? 1 : 0, now, id);
+
+    if (!active) {
+      db.prepare('DELETE FROM sessions WHERE user_id = ?').run(id);
+    }
+    logAudit(req.user!, 'UBAH_STAF', 'Pengguna', name, `Username: ${rawUsername}, Role: ${role}`);
+  } else {
+    if (password.length < 4) {
+      res.status(400).json({ error: 'Password awal minimal 4 karakter.' });
+      return;
+    }
+    const conflict = db.prepare('SELECT id FROM users WHERE username = ?').get(rawUsername);
+    if (conflict) {
+      res.status(409).json({ error: `Username "${rawUsername}" sudah digunakan.` });
+      return;
+    }
+    db.prepare(
+      `INSERT INTO users (id, username, password_hash, name, role, branch, permissions, active, is_owner, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`
+    ).run(id, rawUsername, hashPassword(password), name, role, branch, JSON.stringify(permissions), active ? 1 : 0, now, now);
+
+    logAudit(req.user!, 'TAMBAH_STAF', 'Pengguna', name, `Username: ${rawUsername}, Role: ${role}`);
+  }
+
+  const savedRow = db.prepare('SELECT * FROM users WHERE id = ?').get(id) as unknown as UserRow;
+  res.json(toPublicUser(savedRow));
+});
+
+app.delete('/api/staff/:id', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  const targetId = String(req.params.id);
+  if (targetId === req.user!.id) {
+    res.status(400).json({ error: 'Tidak dapat menghapus akun sendiri.' });
+    return;
+  }
+  const target = db.prepare('SELECT * FROM users WHERE id = ?').get(targetId) as UserRow | undefined;
+  if (!target) {
+    res.status(404).json({ error: 'Pengguna tidak ditemukan.' });
+    return;
+  }
+  if (target.is_owner === 1) {
+    res.status(400).json({ error: 'Akun pemilik utama tidak dapat dihapus.' });
+    return;
+  }
+  db.prepare('DELETE FROM users WHERE id = ?').run(targetId);
+  logAudit(req.user!, 'HAPUS_STAF', 'Pengguna', target.name, `Menghapus akun ${target.username}`);
+  res.json({ ok: true });
+});
+
+// --- Sales Visits ---
+app.post('/api/sales-visits', requireAuth, (req: AuthedRequest, res) => {
+  const b = req.body || {};
+  const saved = putDoc('salesVisits', genId('vis'), {
+    ownerId: 'local',
+    customerId: String(b.customerId || ''),
+    customerName: clampStr(b.customerName, 120),
+    district: clampStr(b.district || 'Pasuruan', 60),
+    salesName: req.user!.name,
+    visitStatus: ['visited', 'ordered', 'collected'].includes(b.visitStatus) ? b.visitStatus : 'visited',
+    orderCode: clampStr(b.orderCode || '', 64),
+    collectedAmount: Math.max(0, Math.round(Number(b.collectedAmount) || 0)),
+    note: clampStr(b.note || '', 240),
+  });
+  logAudit(
+    req.user!,
+    'KUNJUNGAN_SALES',
+    'Sales Canvas',
+    String(saved.customerName),
+    `Status: ${saved.visitStatus}${saved.orderCode ? ` (${saved.orderCode})` : ''}`
+  );
+  res.json(saved);
+});
+
+// --- Serve Built Frontend in Production ---
+const distDir = path.resolve(process.cwd(), 'dist');
+if (fs.existsSync(distDir)) {
+  app.use(express.static(distDir));
+  app.get('*', (req, res, next) => {
+    if (req.path.startsWith('/api/')) return next();
+    res.sendFile(path.join(distDir, 'index.html'));
+  });
+}
+
+// Global error handler
+app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  console.error('[API Error]', err);
+  res.status(500).json({ error: err instanceof Error ? err.message : 'Terjadi kesalahan pada server.' });
+});
+
+const PORT = Number(process.env.API_PORT || process.env.PORT || 3001);
+app.listen(PORT, '0.0.0.0', () => {
+  console.log(`[ArjunoPOS] Server SQLite berjalan di http://0.0.0.0:${PORT} (DB: ${getDbPath()})`);
+});

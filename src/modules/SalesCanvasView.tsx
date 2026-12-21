@@ -20,7 +20,6 @@ import type { CartItem, Customer, CustomerGroup, Order, PaymentMethod, Product }
 
 type SalesTab = 'rute' | 'order' | 'tagih' | 'rekap';
 
-const DISTRICTS = ['Semua', 'Prigen', 'Pandaan', 'Gempol', 'Sukorejo', 'Bangil', 'Purwodadi'];
 const PAY_METHODS: PaymentMethod[] = ['Tunai', 'QRIS', 'Transfer BCA', 'Transfer BRI', 'Tempo / Piutang'];
 
 function getPriceByGroup(product: Product, group: CustomerGroup): number {
@@ -192,13 +191,30 @@ export function SalesCanvasView() {
     [unpaidOrders]
   );
 
+  const districtOptions = useMemo(() => {
+    const set = new Set<string>();
+    customers.forEach((c) => {
+      const d = (c.district || '').trim();
+      if (d) set.add(d);
+    });
+    return ['Semua', ...Array.from(set).sort((a, b) => a.localeCompare(b))];
+  }, [customers]);
+
   const cartSummary = useMemo(() => {
     const totalQty = cart.reduce((s, it) => s + it.quantity, 0);
     const subtotal = cart.reduce((s, it) => s + it.unitPrice * it.quantity, 0);
-    const taxAmount = cart.reduce((s, it) => s + Math.round((it.unitPrice * it.quantity * it.product.taxRate) / 100), 0);
-    const grandTotal = subtotal + taxAmount + shippingFee;
+    const isInclusive = settings?.taxMode === 'inclusive';
+    const taxAmount = cart.reduce((s, it) => {
+      const lineNet = it.unitPrice * it.quantity;
+      if (it.product.taxRate <= 0) return s;
+      const tax = isInclusive
+        ? lineNet - lineNet / (1 + it.product.taxRate / 100)
+        : (lineNet * it.product.taxRate) / 100;
+      return s + Math.round(tax);
+    }, 0);
+    const grandTotal = isInclusive ? subtotal + shippingFee : subtotal + taxAmount + shippingFee;
     return { totalQty, subtotal, taxAmount, grandTotal };
-  }, [cart, shippingFee]);
+  }, [cart, shippingFee, settings?.taxMode]);
 
   const todayStats = useMemo(() => {
     const todayOrders = orders.filter(
@@ -451,7 +467,7 @@ export function SalesCanvasView() {
             </div>
 
             <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
-              {DISTRICTS.map((dist) => (
+              {districtOptions.map((dist) => (
                 <button
                   key={dist}
                   type="button"
@@ -1275,17 +1291,21 @@ export function SalesCanvasView() {
                 <option value="reseller">Agen / Reseller</option>
                 <option value="umum">Umum</option>
               </select>
-              <select
+              <input
+                type="text"
+                list="district-suggestions"
                 value={mitraForm.district}
                 onChange={(e) => setMitraForm({ ...mitraForm, district: e.target.value })}
+                placeholder="Kecamatan / Area"
                 className="w-full min-h-[44px] px-2.5 border border-stone-200 rounded-lg bg-white"
-              >
-                {DISTRICTS.filter((d) => d !== 'Semua').map((d) => (
-                  <option key={d} value={d}>
-                    Kec. {d}
-                  </option>
-                ))}
-              </select>
+              />
+              <datalist id="district-suggestions">
+                {districtOptions
+                  .filter((d) => d !== 'Semua')
+                  .map((d) => (
+                    <option key={d} value={d} />
+                  ))}
+              </datalist>
             </div>
             <input
               type="tel"

@@ -22,7 +22,7 @@ const ALL_MODULES = [
 const ROLE_DEFAULTS: Record<StaffRole, string[]> = ROLE_DEFAULT_PERMISSIONS;
 
 export function SettingsStaffView() {
-  const { settings, staff, auditLogs, saveSettings, saveStaff, deleteStaff, loadDemoData, seeding } = usePos();
+  const { settings, staff, auditLogs, saveSettings, saveStaff, deleteStaff, changePassword, loadDemoData, seeding } = usePos();
   const [tab, setTab] = useState<'store' | 'staff' | 'audit'>('store');
 
   const [storeForm, setStoreForm] = useState({
@@ -53,12 +53,28 @@ export function SettingsStaffView() {
     }
   }, [settings]);
 
-  // New Staff state
+  // Change own password state
+  const [currPwd, setCurrPwd] = useState('');
+  const [newPwd, setNewPwd] = useState('');
+
+  // Staff form state (create / edit)
+  const [editingStaffId, setEditingStaffId] = useState<string | null>(null);
   const [stName, setStName] = useState('');
-  const [stEmail, setStEmail] = useState('');
+  const [stUsername, setStUsername] = useState('');
+  const [stPassword, setStPassword] = useState('');
   const [stRole, setStRole] = useState<StaffRole>('cashier');
   const [stBranch, setStBranch] = useState('Prigen (Pusat)');
   const [stPerms, setStPerms] = useState<string[]>(ROLE_DEFAULTS.cashier);
+
+  const resetStaffForm = () => {
+    setEditingStaffId(null);
+    setStName('');
+    setStUsername('');
+    setStPassword('');
+    setStRole('cashier');
+    setStBranch('Prigen (Pusat)');
+    setStPerms(ROLE_DEFAULTS.cashier);
+  };
 
   const togglePerm = (key: string) => {
     setStPerms((prev) => (prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]));
@@ -211,140 +227,223 @@ export function SettingsStaffView() {
 
       {/* Staff & RBAC */}
       {tab === 'staff' && (
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+        <div className="space-y-6">
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!stName.trim() || !stUsername.trim()) return;
+                const ok = await saveStaff({
+                  ...(editingStaffId ? { id: editingStaffId } : {}),
+                  name: stName,
+                  username: stUsername,
+                  ...(stPassword ? { password: stPassword } : {}),
+                  role: stRole,
+                  branch: stBranch,
+                  active: true,
+                  permissions: stPerms,
+                });
+                if (ok) resetStaffForm();
+              }}
+              className="bg-white border border-stone-200 rounded-xl p-5 space-y-3 h-fit text-xs"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="font-display text-base font-bold text-stone-900">
+                  {editingStaffId ? 'Edit Pengguna / Reset Password' : 'Tambah Pengguna & Hak Akses'}
+                </h3>
+                {editingStaffId && (
+                  <button type="button" onClick={resetStaffForm} className="text-[11px] text-amber-800 hover:underline">
+                    Batal
+                  </button>
+                )}
+              </div>
+              <p className="text-[11px] text-stone-500 leading-relaxed">
+                Buat akun login lokal (username &amp; password) untuk kasir, staf gudang, atau sales lapangan tanpa perlu email Google.
+              </p>
+              <input
+                type="text"
+                required
+                value={stName}
+                onChange={(e) => setStName(e.target.value)}
+                placeholder="Nama Lengkap Staf"
+                className="w-full px-3 py-2 border border-stone-200 rounded-lg"
+              />
+              <input
+                type="text"
+                required
+                value={stUsername}
+                onChange={(e) => setStUsername(e.target.value.toLowerCase().replace(/[^a-z0-9._-]/g, ''))}
+                placeholder="Username login (cth: kasir1, sales_rudi)"
+                className="w-full px-3 py-2 font-mono border border-stone-200 rounded-lg"
+              />
+              <input
+                type="password"
+                required={!editingStaffId}
+                minLength={4}
+                value={stPassword}
+                onChange={(e) => setStPassword(e.target.value)}
+                placeholder={editingStaffId ? 'Password baru (kosongkan jika tidak diubah)' : 'Password awal (min. 4 karakter)'}
+                className="w-full px-3 py-2 border border-stone-200 rounded-lg"
+              />
+              <div className="grid grid-cols-2 gap-2">
+                <select
+                  value={stRole}
+                  onChange={(e) => {
+                    const r = e.target.value as StaffRole;
+                    setStRole(r);
+                    setStPerms(ROLE_DEFAULTS[r]);
+                    if (r === 'sales') setStBranch('Rute Prigen - Pandaan');
+                  }}
+                  className="w-full px-2.5 py-2 border border-stone-200 rounded-lg bg-white"
+                >
+                  <option value="admin">Admin / Pemilik</option>
+                  <option value="manager">Manajer Toko</option>
+                  <option value="cashier">Kasir POS</option>
+                  <option value="warehouse">Staf Gudang</option>
+                  <option value="sales">Sales Lapangan</option>
+                </select>
+                <input
+                  type="text"
+                  value={stBranch}
+                  onChange={(e) => setStBranch(e.target.value)}
+                  placeholder="Cabang / Area Rute"
+                  className="w-full px-2.5 py-2 border border-stone-200 rounded-lg bg-white"
+                />
+              </div>
+              <div className="space-y-1.5 pt-1">
+                <p className="text-stone-500 font-medium">Izin Modul:</p>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {ALL_MODULES.map((m) => (
+                    <label key={m.key} className="inline-flex items-center gap-1.5 text-stone-700">
+                      <input
+                        type="checkbox"
+                        checked={stPerms.includes(m.key)}
+                        onChange={() => togglePerm(m.key)}
+                      />
+                      {m.label}
+                    </label>
+                  ))}
+                </div>
+              </div>
+              <button
+                type="submit"
+                className="w-full inline-flex items-center justify-center gap-1.5 py-2.5 font-semibold bg-amber-700 text-white rounded-lg hover:bg-amber-800"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                {editingStaffId ? 'Simpan Perubahan' : 'Simpan Staf'}
+              </button>
+            </form>
+
+            <div className="lg:col-span-2 bg-white border border-stone-200 rounded-xl overflow-hidden">
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-stone-200 bg-stone-50/70 text-xs text-stone-500">
+                      <th className="py-3 px-4 font-medium">Nama &amp; Username</th>
+                      <th className="py-3 px-4 font-medium">Role &amp; Cabang</th>
+                      <th className="py-3 px-4 font-medium">Modul Diizinkan</th>
+                      <th className="py-3 px-4 font-medium text-right">Aksi</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-stone-100 text-xs">
+                    {staff.map((s) => (
+                      <tr key={s.id}>
+                        <td className="py-3 px-4">
+                          <p className="font-semibold text-stone-900">{s.name}</p>
+                          <p className="font-mono text-stone-500">@{s.username || s.email}</p>
+                        </td>
+                        <td className="py-3 px-4">
+                          <p className="font-medium text-stone-800">{ROLE_LABELS[s.role] || s.role}</p>
+                          <p className="text-stone-500">{s.branch}</p>
+                        </td>
+                        <td className="py-3 px-4 text-stone-600 max-w-xs">
+                          {s.permissions.join(' · ')}
+                        </td>
+                        <td className="py-3 px-4 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-3">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingStaffId(s.id);
+                                setStName(s.name);
+                                setStUsername(s.username || s.email);
+                                setStPassword('');
+                                setStRole(s.role);
+                                setStBranch(s.branch);
+                                setStPerms(s.permissions);
+                              }}
+                              className="font-medium text-amber-800 hover:underline"
+                            >
+                              Edit
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                saveStaff({
+                                  id: s.id,
+                                  name: s.name,
+                                  username: s.username || s.email,
+                                  role: s.role,
+                                  branch: s.branch,
+                                  active: !s.active,
+                                  permissions: s.permissions,
+                                })
+                              }
+                              className={`font-medium ${s.active ? 'text-emerald-700' : 'text-stone-400'}`}
+                            >
+                              {s.active ? 'Aktif' : 'Nonaktif'}
+                            </button>
+                            {!s.isOwner && (
+                              <button type="button" onClick={() => deleteStaff(s.id)} className="text-stone-400 hover:text-red-700">
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
           <form
             onSubmit={async (e) => {
               e.preventDefault();
-              if (!stName.trim() || !stEmail.trim()) return;
-              await saveStaff({
-                name: stName,
-                email: stEmail,
-                role: stRole,
-                branch: stBranch,
-                active: true,
-                permissions: stPerms,
-              });
-              setStName('');
-              setStEmail('');
+              if (!currPwd || newPwd.length < 4) return;
+              const ok = await changePassword(currPwd, newPwd);
+              if (ok) {
+                setCurrPwd('');
+                setNewPwd('');
+              }
             }}
-            className="bg-white border border-stone-200 rounded-xl p-5 space-y-3 h-fit text-xs"
+            className="bg-white border border-stone-200 rounded-xl p-5 max-w-xl space-y-3 text-xs"
           >
-            <h3 className="font-display text-base font-bold text-stone-900">Tambah Pengguna & Hak Akses</h3>
-            <p className="text-[11px] text-stone-500 leading-relaxed">
-              Gunakan alamat email Google (Gmail) staf. Saat staf login dengan Google, akses otomatis dibatasi sesuai role dan izin modul di bawah.
-            </p>
-            <input
-              type="text"
-              required
-              value={stName}
-              onChange={(e) => setStName(e.target.value)}
-              placeholder="Nama Lengkap Staf"
-              className="w-full px-3 py-2 border border-stone-200 rounded-lg"
-            />
-            <input
-              type="email"
-              required
-              value={stEmail}
-              onChange={(e) => setStEmail(e.target.value)}
-              placeholder="Email Google Staf (cth: sales@gmail.com)"
-              className="w-full px-3 py-2 border border-stone-200 rounded-lg"
-            />
-            <div className="grid grid-cols-2 gap-2">
-              <select
-                value={stRole}
-                onChange={(e) => {
-                  const r = e.target.value as StaffRole;
-                  setStRole(r);
-                  setStPerms(ROLE_DEFAULTS[r]);
-                  if (r === 'sales') setStBranch('Rute Prigen - Pandaan');
-                }}
-                className="w-full px-2.5 py-2 border border-stone-200 rounded-lg bg-white"
-              >
-                <option value="admin">Admin / Pemilik</option>
-                <option value="manager">Manajer Toko</option>
-                <option value="cashier">Kasir POS</option>
-                <option value="warehouse">Staf Gudang</option>
-                <option value="sales">Sales Lapangan</option>
-              </select>
-              <select
-                value={stBranch}
-                onChange={(e) => setStBranch(e.target.value)}
-                className="w-full px-2.5 py-2 border border-stone-200 rounded-lg bg-white"
-              >
-                <option value="Prigen (Pusat)">Prigen (Pusat)</option>
-                <option value="Gudang Pandaan">Gudang Pandaan</option>
-                <option value="Rute Prigen - Pandaan">Rute Prigen - Pandaan</option>
-              </select>
+            <h3 className="font-display text-base font-bold text-stone-900">Ganti Password Akun Anda</h3>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <input
+                type="password"
+                required
+                value={currPwd}
+                onChange={(e) => setCurrPwd(e.target.value)}
+                placeholder="Password saat ini"
+                className="w-full px-3 py-2 border border-stone-200 rounded-lg"
+              />
+              <input
+                type="password"
+                required
+                minLength={4}
+                value={newPwd}
+                onChange={(e) => setNewPwd(e.target.value)}
+                placeholder="Password baru (min. 4 karakter)"
+                className="w-full px-3 py-2 border border-stone-200 rounded-lg"
+              />
             </div>
-            <div className="space-y-1.5 pt-1">
-              <p className="text-stone-500 font-medium">Izin Modul:</p>
-              <div className="grid grid-cols-2 gap-1.5">
-                {ALL_MODULES.map((m) => (
-                  <label key={m.key} className="inline-flex items-center gap-1.5 text-stone-700">
-                    <input
-                      type="checkbox"
-                      checked={stPerms.includes(m.key)}
-                      onChange={() => togglePerm(m.key)}
-                    />
-                    {m.label}
-                  </label>
-                ))}
-              </div>
-            </div>
-            <button
-              type="submit"
-              className="w-full inline-flex items-center justify-center gap-1.5 py-2.5 font-semibold bg-amber-700 text-white rounded-lg hover:bg-amber-800"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              Simpan Staf
+            <button type="submit" className="px-4 py-2 font-semibold bg-stone-900 text-white rounded-lg hover:bg-stone-800">
+              Perbarui Password
             </button>
           </form>
-
-          <div className="lg:col-span-2 bg-white border border-stone-200 rounded-xl overflow-hidden">
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse">
-                <thead>
-                  <tr className="border-b border-stone-200 bg-stone-50/70 text-xs text-stone-500">
-                    <th className="py-3 px-4 font-medium">Nama & Email</th>
-                    <th className="py-3 px-4 font-medium">Role & Cabang</th>
-                    <th className="py-3 px-4 font-medium">Modul Diizinkan</th>
-                    <th className="py-3 px-4 font-medium text-right">Aksi</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-stone-100 text-xs">
-                  {staff.map((s) => (
-                    <tr key={s.id}>
-                      <td className="py-3 px-4">
-                        <p className="font-semibold text-stone-900">{s.name}</p>
-                        <p className="text-stone-500">{s.email}</p>
-                      </td>
-                      <td className="py-3 px-4">
-                        <p className="font-medium text-stone-800">{ROLE_LABELS[s.role] || s.role}</p>
-                        <p className="text-stone-500">{s.branch}</p>
-                      </td>
-                      <td className="py-3 px-4 text-stone-600 max-w-xs">
-                        {s.permissions.join(' · ')}
-                      </td>
-                      <td className="py-3 px-4 text-right">
-                        <div className="inline-flex items-center gap-3">
-                          <button
-                            type="button"
-                            onClick={() => saveStaff({ ...s, active: !s.active })}
-                            className={`font-medium ${s.active ? 'text-emerald-700' : 'text-stone-400'}`}
-                          >
-                            {s.active ? 'Aktif' : 'Nonaktif'}
-                          </button>
-                          <button type="button" onClick={() => deleteStaff(s.id)} className="text-stone-400 hover:text-red-700">
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
         </div>
       )}
 

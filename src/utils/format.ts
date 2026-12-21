@@ -1,4 +1,3 @@
-import type { Timestamp } from 'firebase/firestore';
 import type { CustomerGroup, Product } from '../types/pos';
 
 export function formatRp(amount: number): string {
@@ -21,17 +20,14 @@ export function formatRpCompact(amount: number): string {
   return formatRp(safe);
 }
 
-export function toJsDate(value?: Timestamp | Date | string | null): Date {
+export function toJsDate(value?: Date | string | null): Date {
   if (!value) return new Date();
   if (value instanceof Date) return value;
   if (typeof value === 'string') return new Date(value);
-  if (typeof (value as Timestamp).toDate === 'function') {
-    return (value as Timestamp).toDate();
-  }
   return new Date();
 }
 
-export function formatDateID(value?: Timestamp | Date | string | null): string {
+export function formatDateID(value?: Date | string | null): string {
   return new Intl.DateTimeFormat('id-ID', {
     day: '2-digit',
     month: 'short',
@@ -39,7 +35,7 @@ export function formatDateID(value?: Timestamp | Date | string | null): string {
   }).format(toJsDate(value));
 }
 
-export function formatDateTimeID(value?: Timestamp | Date | string | null): string {
+export function formatDateTimeID(value?: Date | string | null): string {
   return new Intl.DateTimeFormat('id-ID', {
     day: '2-digit',
     month: 'short',
