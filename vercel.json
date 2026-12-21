@@ -20,7 +20,11 @@
   ],
   "rewrites": [
     {
-      "source": "/((?!assets/|src/assets/|sw\\.js|workbox-.*\\.js|manifest\\.webmanifest|registerSW\\.js|.*\\.(?:png|jpg|jpeg|svg|ico|webp|woff2?|css|js|json|map)).*)",
+      "source": "/api/(.*)",
+      "destination": "/api"
+    },
+    {
+      "source": "/((?!api/|assets/|src/assets/|sw\\.js|workbox-.*\\.js|manifest\\.webmanifest|registerSW\\.js|.*\\.(?:png|jpg|jpeg|svg|ico|webp|woff2?|css|js|json|map)).*)",
       "destination": "/index.html"
     }
   ]

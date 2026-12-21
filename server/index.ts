@@ -54,7 +54,10 @@ function parseCookies(header?: string): Record<string, string> {
 
 function setSessionCookie(res: Response, token: string): void {
   const maxAgeSec = 14 * 24 * 60 * 60;
-  const secureFlag = process.env.NODE_ENV === 'production' && process.env.COOKIE_SECURE === 'true' ? '; Secure' : '';
+  const secureFlag =
+    process.env.VERCEL || (process.env.NODE_ENV === 'production' && process.env.COOKIE_SECURE === 'true')
+      ? '; Secure'
+      : '';
   res.setHeader(
     'Set-Cookie',
     `${SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSec}${secureFlag}`
@@ -1532,7 +1535,7 @@ app.post('/api/sales-visits', requireAuth, (req: AuthedRequest, res) => {
 
 // --- Serve Built Frontend in Production ---
 const distDir = path.resolve(process.cwd(), 'dist');
-if (fs.existsSync(distDir)) {
+if (!process.env.VERCEL && fs.existsSync(distDir)) {
   app.use(express.static(distDir));
   app.get('*', (req, res, next) => {
     if (req.path.startsWith('/api/')) return next();
@@ -1546,7 +1549,11 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
   res.status(500).json({ error: err instanceof Error ? err.message : 'Terjadi kesalahan pada server.' });
 });
 
-const PORT = Number(process.env.API_PORT || process.env.PORT || 3001);
-app.listen(PORT, '0.0.0.0', () => {
-  console.log(`[ArjunoPOS] Server SQLite berjalan di http://0.0.0.0:${PORT} (DB: ${getDbPath()})`);
-});
+if (!process.env.VERCEL) {
+  const PORT = Number(process.env.API_PORT || process.env.PORT || 3001);
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`[ArjunoPOS] Server SQLite berjalan di http://0.0.0.0:${PORT} (DB: ${getDbPath()})`);
+  });
+}
+
+export default app;

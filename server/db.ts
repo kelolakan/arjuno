@@ -52,7 +52,9 @@ export const ROLE_DEFAULT_PERMISSIONS: Record<PublicUser['role'], string[]> = {
 
 const DB_PATH = process.env.DB_PATH
   ? path.resolve(process.env.DB_PATH)
-  : path.resolve(process.cwd(), 'data', 'arjunopos.db');
+  : process.env.VERCEL
+    ? path.join('/tmp', 'arjunopos.db')
+    : path.resolve(process.cwd(), 'data', 'arjunopos.db');
 
 fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
 
