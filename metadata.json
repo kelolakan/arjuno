@@ -1,0 +1,6 @@
+{
+  "name": "ArjunoPOS — POS & Distribusi Kopi Bubuk Pasuruan",
+  "description": "Sistem Point of Sale, inventori, pembelian, shift kasir, pelanggan, dan akuntansi terpadu untuk distributor kopi bubuk di Prigen & Pandaan, Kabupaten Pasuruan.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
