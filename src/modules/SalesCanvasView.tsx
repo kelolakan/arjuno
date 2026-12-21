@@ -91,7 +91,7 @@ export function SalesCanvasView() {
     notify,
   } = usePos();
 
-  const storeName = settings?.storeName || 'UD. Kopi Arjuno Prigen';
+  const storeName = settings?.storeName || 'Kopi Rakyat Indonesia';
 
   const [tab, setTab] = useState<SalesTab>('rute');
   const [districtFilter, setDistrictFilter] = useState<string>('Semua');

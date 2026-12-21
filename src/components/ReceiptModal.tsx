@@ -9,7 +9,7 @@ export function ReceiptModal() {
 
   if (!receiptOrder) return null;
 
-  const storeName = settings?.storeName || 'UD. Kopi Arjuno Prigen';
+  const storeName = settings?.storeName || 'Kopi Rakyat Indonesia';
   const address = settings?.address || 'Jl. Raya Prigen - Pandaan No. 48, Kab. Pasuruan';
   const phone = settings?.phone || '0812-3456-7890';
   const npwp = settings?.npwp || '';

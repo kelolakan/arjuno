@@ -249,7 +249,7 @@ app.put('/api/settings', requireAuth, requireAdmin, (req: AuthedRequest, res) =>
   const body = req.body || {};
   const saved = putDoc('settings', 'main', {
     ownerId: 'local',
-    storeName: clampStr(body.storeName ?? curr.storeName ?? 'UD. Kopi Arjuno Prigen', 120),
+    storeName: clampStr(body.storeName ?? curr.storeName ?? 'Kopi Rakyat Indonesia', 120),
     tagline: clampStr(body.tagline ?? curr.tagline ?? '', 160),
     address: clampStr(body.address ?? curr.address ?? '', 240),
     phone: clampStr(body.phone ?? curr.phone ?? '', 32),

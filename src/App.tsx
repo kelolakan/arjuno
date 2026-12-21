@@ -226,7 +226,7 @@ function PosShell() {
     : visibleNavItems[0]?.id || 'sales';
 
   const activeItem = visibleNavItems.find((n) => n.id === safeActiveNav) || NAV_ITEMS[0];
-  const storeTitle = settings?.storeName || 'UD. Kopi Arjuno Prigen';
+  const storeTitle = settings?.storeName || 'Kopi Rakyat Indonesia';
 
   const renderContent = () => {
     switch (safeActiveNav) {

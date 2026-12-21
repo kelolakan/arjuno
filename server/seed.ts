@@ -21,13 +21,13 @@ export function seedDemoData(actor: PublicUser): void {
   withTransaction(() => {
     putDoc('settings', 'main', {
       ownerId: 'local',
-      storeName: 'UD. Kopi Arjuno Prigen',
+      storeName: 'Kopi Rakyat Indonesia',
       tagline: 'Distributor & Roastery Kopi Bubuk Pasuruan',
       address: 'Jl. Raya Prigen - Pandaan No. 48, Kec. Prigen, Kab. Pasuruan, Jawa Timur 67157',
       phone: '0812-3456-7890',
       npwp: '09.482.115.4-624.000',
       receiptFooter:
-        'Terima kasih telah bermitra dengan UD. Kopi Arjuno Prigen. Kopi segar langsung dari lereng Arjuno-Welirang.',
+        'Terima kasih telah bermitra dengan Kopi Rakyat Indonesia. Kopi segar langsung dari lereng Arjuno-Welirang.',
       currency: 'IDR',
       defaultTaxRate: 11,
       taxMode: 'exclusive',

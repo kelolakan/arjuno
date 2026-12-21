@@ -302,7 +302,7 @@ export function ensureInitialAdmin(): void {
   if (!existingSettings) {
     putDoc('settings', 'main', {
       ownerId: 'local',
-      storeName: 'UD. Kopi Arjuno Prigen',
+      storeName: 'Kopi Rakyat Indonesia',
       tagline: 'Distributor & Roastery Kopi Bubuk Pasuruan',
       address: 'Jl. Raya Prigen - Pandaan No. 48, Kec. Prigen, Kab. Pasuruan',
       phone: '0812-3456-7890',
