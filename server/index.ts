@@ -153,8 +153,10 @@ app.post('/api/auth/logout', (req: AuthedRequest, res) => {
   res.json({ ok: true });
 });
 
-app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
-  res.json({ user: req.user });
+app.get('/api/auth/me', (req: AuthedRequest, res) => {
+  const token = extractToken(req);
+  const user = token ? getUserBySessionToken(token) : null;
+  res.json({ user: user || null });
 });
 
 app.post('/api/auth/change-password', requireAuth, (req: AuthedRequest, res) => {

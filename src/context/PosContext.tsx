@@ -314,10 +314,12 @@ export function PosProvider({ children }: { children: React.ReactNode }) {
     let active = true;
     const checkSession = async () => {
       try {
-        const res = await apiRequest<{ user: AuthUser }>('/api/auth/me');
+        const res = await apiRequest<{ user: AuthUser | null }>('/api/auth/me');
         if (!active) return;
         setUser(res.user);
-        applyInitialNav(res.user);
+        if (res.user) {
+          applyInitialNav(res.user);
+        }
       } catch {
         if (!active) return;
         setUser(null);
