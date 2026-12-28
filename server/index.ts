@@ -12,6 +12,7 @@ import {
   deleteUser,
   deleteUserSessions,
   ensureDbReady,
+  ensureDefaultCoaAndTaxes,
   genId,
   genInvoiceCode,
   getDbInfo,
@@ -1659,6 +1660,23 @@ app.delete('/api/taxes/:id', requireAuth, requireAdmin, asyncHandler(async (req,
   await deleteDoc('taxes', String(req.params.id));
   res.json({ ok: true });
 }));
+
+app.post(
+  '/api/accounts/init-defaults',
+  requireAuth,
+  requireAdmin,
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const result = await ensureDefaultCoaAndTaxes();
+    await logAudit(
+      req.user!,
+      'INIT_COA_STANDAR',
+      'Akuntansi',
+      'Chart of Accounts',
+      `Menambahkan ${result.addedAccounts} akun COA standar & ${result.addedTaxes} aturan pajak`
+    );
+    res.json(result);
+  })
+);
 
 app.post('/api/accounts', requireAuth, requireAdmin, asyncHandler(async (req, res) => {
   const b = req.body || {};

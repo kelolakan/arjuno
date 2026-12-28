@@ -52,6 +52,26 @@ export const ROLE_DEFAULT_PERMISSIONS: Record<PublicUser['role'], string[]> = {
   sales: ['sales', 'customers', 'orders'],
 };
 
+export const STANDARD_COA_ACCOUNTS = [
+  { id: 'acc_1010', code: '1010', name: 'Kas Operasional (Cash on Hand)', accountType: 'Asset', balance: 0 },
+  { id: 'acc_1020', code: '1020', name: 'Bank / QRIS Operasional', accountType: 'Asset', balance: 0 },
+  { id: 'acc_1100', code: '1100', name: 'Piutang Usaha (Accounts Receivable)', accountType: 'Asset', balance: 0 },
+  { id: 'acc_1200', code: '1200', name: 'Persediaan Kopi (Inventory)', accountType: 'Asset', balance: 0 },
+  { id: 'acc_2010', code: '2010', name: 'Hutang Supplier (Accounts Payable)', accountType: 'Liability', balance: 0 },
+  { id: 'acc_2100', code: '2100', name: 'PPN Keluaran (Tax Payable)', accountType: 'Liability', balance: 0 },
+  { id: 'acc_3010', code: '3010', name: 'Modal Pemilik (Owner Equity)', accountType: 'Equity', balance: 0 },
+  { id: 'acc_4010', code: '4010', name: 'Penjualan Kopi (Sales Revenue)', accountType: 'Revenue', balance: 0 },
+  { id: 'acc_5010', code: '5010', name: 'Harga Pokok Penjualan / HPP (COGS)', accountType: 'COGS', balance: 0 },
+  { id: 'acc_6010', code: '6010', name: 'Beban Operasional (Roastery, Listrik & Umum)', accountType: 'Expense', balance: 0 },
+  { id: 'acc_6020', code: '6020', name: 'Beban Pengiriman & Logistik', accountType: 'Expense', balance: 0 },
+  { id: 'acc_6030', code: '6030', name: 'Beban Gaji & Komisi Sales', accountType: 'Expense', balance: 0 },
+] as const;
+
+export const STANDARD_TAX_RULES = [
+  { id: 'tax_ppn11', name: 'PPN 11%', rate: 11, taxType: 'exclusive', active: true },
+  { id: 'tax_zero', name: 'Bebas Pajak / UMKM (0%)', rate: 0, taxType: 'exclusive', active: true },
+] as const;
+
 const DATABASE_URL = (process.env.DATABASE_URL || '').trim();
 const IS_POSTGRES = Boolean(DATABASE_URL);
 
@@ -250,6 +270,104 @@ async function initSchema(): Promise<void> {
       ['settings', 'main', JSON.stringify(defaultSettings), now, now]
     );
   }
+
+  // Ensure standard Chart of Accounts (balance = 0) exists on clean production DB
+  const accCount = await countDocsRaw('accounts');
+  if (accCount === 0) {
+    const now = nowIso();
+    for (const acc of STANDARD_COA_ACCOUNTS) {
+      await runRaw(
+        `INSERT INTO documents (collection, id, data, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(collection, id) DO NOTHING`,
+        [
+          'accounts',
+          acc.id,
+          JSON.stringify({
+            ownerId: 'local',
+            code: acc.code,
+            name: acc.name,
+            accountType: acc.accountType,
+            balance: acc.balance,
+          }),
+          now,
+          now,
+        ]
+      );
+    }
+  }
+
+  // Ensure standard tax rules exist on clean production DB
+  const taxCount = await countDocsRaw('taxes');
+  if (taxCount === 0) {
+    const now = nowIso();
+    for (const tax of STANDARD_TAX_RULES) {
+      await runRaw(
+        `INSERT INTO documents (collection, id, data, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(collection, id) DO NOTHING`,
+        [
+          'taxes',
+          tax.id,
+          JSON.stringify({
+            ownerId: 'local',
+            name: tax.name,
+            rate: tax.rate,
+            taxType: tax.taxType,
+            active: tax.active,
+          }),
+          now,
+          now,
+        ]
+      );
+    }
+  }
+}
+
+async function countDocsRaw(collection: string): Promise<number> {
+  if (IS_POSTGRES) {
+    const res = await getPgPool().query('SELECT COUNT(*)::int AS cnt FROM documents WHERE collection = $1', [collection]);
+    return Number(res.rows[0]?.cnt || 0);
+  }
+  const db = await getSqliteDb();
+  const row = db.prepare('SELECT COUNT(*) as cnt FROM documents WHERE collection = ?').get(collection) as { cnt: number };
+  return Number(row?.cnt || 0);
+}
+
+export async function ensureDefaultCoaAndTaxes(): Promise<{ addedAccounts: number; addedTaxes: number }> {
+  const existingAccounts = await listDocs<{ code: string }>('accounts', 200);
+  const existingCodes = new Set(existingAccounts.map((a) => a.code));
+  let addedAccounts = 0;
+  for (const acc of STANDARD_COA_ACCOUNTS) {
+    if (!existingCodes.has(acc.code)) {
+      await putDoc('accounts', acc.id, {
+        ownerId: 'local',
+        code: acc.code,
+        name: acc.name,
+        accountType: acc.accountType,
+        balance: acc.balance,
+      });
+      addedAccounts++;
+    }
+  }
+
+  const existingTaxes = await listDocs<{ name: string }>('taxes', 100);
+  const existingTaxIds = new Set(existingTaxes.map((t) => t.id));
+  let addedTaxes = 0;
+  for (const tax of STANDARD_TAX_RULES) {
+    if (!existingTaxIds.has(tax.id)) {
+      await putDoc('taxes', tax.id, {
+        ownerId: 'local',
+        name: tax.name,
+        rate: tax.rate,
+        taxType: tax.taxType,
+        active: tax.active,
+      });
+      addedTaxes++;
+    }
+  }
+
+  return { addedAccounts, addedTaxes };
 }
 
 async function countUsersRaw(): Promise<number> {

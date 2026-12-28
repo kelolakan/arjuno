@@ -1,11 +1,13 @@
 import { useState } from 'react';
-import { Plus, Trash2 } from 'lucide-react';
+import { BookOpenCheck, Plus, Trash2 } from 'lucide-react';
 import { usePos } from '../context/PosContext';
+import { apiRequest } from '../lib/api';
 import { formatDateTimeID, formatRp } from '../utils/format';
 import type { AccountType } from '../types/pos';
 
 export function AccountingView() {
-  const { accounts, expenses, taxes, saveAccount, deleteAccount, recordExpense, saveTaxRule, deleteTaxRule } = usePos();
+  const { accounts, expenses, taxes, saveAccount, deleteAccount, recordExpense, saveTaxRule, deleteTaxRule, refreshBackoffice, notify } = usePos();
+  const [initingCoa, setInitingCoa] = useState(false);
 
   const [tab, setTab] = useState<'coa' | 'journal' | 'taxes'>('coa');
 
@@ -56,7 +58,7 @@ export function AccountingView() {
       </div>
 
       {/* Sub-navigation */}
-      <div className="bg-white border border-stone-200 rounded-xl p-4 flex items-center justify-between gap-3">
+      <div className="bg-white border border-stone-200 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-1 p-1 bg-stone-100 rounded-lg overflow-x-auto">
           {(
             [
@@ -77,6 +79,35 @@ export function AccountingView() {
             </button>
           ))}
         </div>
+
+        {(accounts.length < 12 || taxes.length < 2) && (
+          <button
+            type="button"
+            disabled={initingCoa}
+            onClick={async () => {
+              setInitingCoa(true);
+              try {
+                const res = await apiRequest<{ addedAccounts: number; addedTaxes: number }>('/api/accounts/init-defaults', {
+                  method: 'POST',
+                });
+                await refreshBackoffice();
+                notify(
+                  res.addedAccounts > 0 || res.addedTaxes > 0
+                    ? `Berhasil menambahkan ${res.addedAccounts} akun COA standar & ${res.addedTaxes} tarif pajak.`
+                    : 'Semua akun COA & tarif pajak standar sudah lengkap.'
+                );
+              } catch (err) {
+                notify(err instanceof Error ? err.message : 'Gagal memuat COA standar.', 'error');
+              } finally {
+                setInitingCoa(false);
+              }
+            }}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold bg-amber-700 text-white rounded-lg hover:bg-amber-800 disabled:opacity-50 whitespace-nowrap"
+          >
+            <BookOpenCheck className="w-3.5 h-3.5" />
+            {initingCoa ? 'Memuat...' : 'Isi COA & Pajak Standar'}
+          </button>
+        )}
       </div>
 
       {/* Tab 1: Chart of Accounts */}
