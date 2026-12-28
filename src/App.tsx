@@ -58,17 +58,49 @@ const PREVIEW_ROLES: { value: '' | StaffRole; label: string }[] = [
 ];
 
 function SignInScreen() {
-  const { login } = usePos();
+  const { login, needsSetup, setupInitialAdmin } = usePos();
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [adminName, setAdminName] = useState('');
+  const [storeName, setStoreName] = useState('Kopi Rakyat Indonesia');
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!username.trim() || !password) return;
-    setSubmitting(true);
     setErrorMsg('');
+    if (needsSetup) {
+      if (!adminName.trim()) {
+        setErrorMsg('Nama lengkap pemilik / admin wajib diisi.');
+        return;
+      }
+      if (password.length < 8) {
+        setErrorMsg('Password admin minimal 8 karakter.');
+        return;
+      }
+      if (password !== confirmPassword) {
+        setErrorMsg('Konfirmasi password tidak cocok.');
+        return;
+      }
+      setSubmitting(true);
+      try {
+        await setupInitialAdmin({
+          name: adminName.trim(),
+          username: username.trim().toLowerCase(),
+          password,
+          storeName: storeName.trim() || 'Kopi Rakyat Indonesia',
+        });
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : 'Gagal membuat akun admin awal.');
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
+
+    setSubmitting(true);
     try {
       await login(username.trim(), password);
     } catch (err) {
@@ -91,19 +123,56 @@ function SignInScreen() {
 
         <div className="max-w-md w-full py-10 space-y-6">
           <div className="space-y-2.5">
-            <p className="text-xs font-medium text-amber-800">Distributor &amp; Roastery Kopi Bubuk</p>
+            <p className="text-xs font-medium text-amber-800">
+              {needsSetup ? 'Inisialisasi Sistem Baru · Kopi Rakyat Indonesia' : 'Distributor & Roastery Kopi Bubuk'}
+            </p>
             <h1
               className="font-display text-3xl sm:text-4xl font-bold text-stone-900 tracking-tight leading-tight"
               style={{ textWrap: 'balance' }}
             >
-              Sistem POS &amp; Distribusi Kopi Bubuk Terpadu
+              {needsSetup ? 'Buat Akun Admin Pertama' : 'Sistem POS & Distribusi Kopi Bubuk Terpadu'}
             </h1>
             <p className="text-sm text-stone-600 leading-relaxed">
-              Masuk menggunakan username dan password akun staf atau admin Anda tanpa perlu login Google.
+              {needsSetup
+                ? 'Database belum memiliki akun pengguna. Buat akun Pemilik / Admin utama Anda di bawah ini — halaman setup ini otomatis terkunci permanen setelah selesai.'
+                : 'Masuk menggunakan username dan password akun staf atau admin Anda.'}
             </p>
           </div>
 
-          <form onSubmit={handleSubmit} className="space-y-4">
+          <form onSubmit={handleSubmit} className="space-y-3.5">
+            {needsSetup && (
+              <>
+                <div className="space-y-1.5">
+                  <label htmlFor="setup-store" className="block text-xs font-medium text-stone-700">
+                    Nama Usaha
+                  </label>
+                  <input
+                    id="setup-store"
+                    type="text"
+                    required
+                    value={storeName}
+                    onChange={(e) => setStoreName(e.target.value)}
+                    placeholder="Kopi Rakyat Indonesia"
+                    className="w-full px-3.5 py-2.5 text-sm bg-stone-50 border border-stone-300 rounded-lg focus:outline-none focus:bg-white focus:border-amber-700"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <label htmlFor="setup-name" className="block text-xs font-medium text-stone-700">
+                    Nama Lengkap Pemilik / Admin
+                  </label>
+                  <input
+                    id="setup-name"
+                    type="text"
+                    required
+                    value={adminName}
+                    onChange={(e) => setAdminName(e.target.value)}
+                    placeholder="cth: Ahmad Fauzi"
+                    className="w-full px-3.5 py-2.5 text-sm bg-stone-50 border border-stone-300 rounded-lg focus:outline-none focus:bg-white focus:border-amber-700"
+                  />
+                </div>
+              </>
+            )}
+
             <div className="space-y-1.5">
               <label htmlFor="login-username" className="block text-xs font-medium text-stone-700">
                 Username
@@ -115,26 +184,45 @@ function SignInScreen() {
                 required
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
-                placeholder="cth: admin, kasir, sales"
+                placeholder={needsSetup ? 'huruf kecil/angka, cth: owner.kopi' : 'Masukkan username Anda'}
                 className="w-full px-3.5 py-2.5 text-sm bg-stone-50 border border-stone-300 rounded-lg focus:outline-none focus:bg-white focus:border-amber-700"
               />
             </div>
 
             <div className="space-y-1.5">
               <label htmlFor="login-password" className="block text-xs font-medium text-stone-700">
-                Password
+                Password {needsSetup && <span className="text-stone-400 font-normal">(min. 8 karakter)</span>}
               </label>
               <input
                 id="login-password"
                 type="password"
-                autoComplete="current-password"
+                autoComplete={needsSetup ? 'new-password' : 'current-password'}
                 required
+                minLength={needsSetup ? 8 : undefined}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder="Masukkan password"
+                placeholder={needsSetup ? 'Minimal 8 karakter' : 'Masukkan password'}
                 className="w-full px-3.5 py-2.5 text-sm bg-stone-50 border border-stone-300 rounded-lg focus:outline-none focus:bg-white focus:border-amber-700"
               />
             </div>
+
+            {needsSetup && (
+              <div className="space-y-1.5">
+                <label htmlFor="setup-confirm-password" className="block text-xs font-medium text-stone-700">
+                  Konfirmasi Password
+                </label>
+                <input
+                  id="setup-confirm-password"
+                  type="password"
+                  autoComplete="new-password"
+                  required
+                  value={confirmPassword}
+                  onChange={(e) => setConfirmPassword(e.target.value)}
+                  placeholder="Ulangi password admin"
+                  className="w-full px-3.5 py-2.5 text-sm bg-stone-50 border border-stone-300 rounded-lg focus:outline-none focus:bg-white focus:border-amber-700"
+                />
+              </div>
+            )}
 
             {errorMsg && (
               <div className="px-3.5 py-2.5 text-xs font-medium text-red-800 bg-red-50 border border-red-200 rounded-lg">
@@ -147,24 +235,19 @@ function SignInScreen() {
               disabled={submitting}
               className="w-full inline-flex items-center justify-center gap-2 px-6 py-3 text-sm font-semibold bg-amber-700 text-white rounded-lg hover:bg-amber-800 disabled:opacity-60 transition-colors"
             >
-              {submitting ? 'Memeriksa akun...' : 'Masuk ke ArjunoPOS'}
+              {submitting
+                ? needsSetup
+                  ? 'Membuat akun admin...'
+                  : 'Memeriksa akun...'
+                : needsSetup
+                  ? 'Buat Akun Admin & Mulai'
+                  : 'Masuk ke ArjunoPOS'}
             </button>
           </form>
-
-          <div className="p-3.5 bg-stone-50 border border-stone-200 rounded-lg text-xs text-stone-600 space-y-1">
-            <p className="font-semibold text-stone-800">Akun Admin Bawaan (Instalasi Baru):</p>
-            <p>
-              Username: <code className="font-mono font-semibold text-stone-900">admin</code> · Password:{' '}
-              <code className="font-mono font-semibold text-stone-900">admin123</code>
-            </p>
-            <p className="text-[11px] text-stone-500">
-              Segera ubah password di menu Pengaturan &amp; Staf setelah login pertama.
-            </p>
-          </div>
         </div>
 
         <p className="text-xs text-stone-500">
-          ArjunoPOS · Mata uang Rupiah (IDR) · Database SQLite Lokal Ringan
+          ArjunoPOS · Kopi Rakyat Indonesia · Mata uang Rupiah (IDR)
         </p>
       </div>
 

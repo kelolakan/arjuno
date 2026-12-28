@@ -141,6 +141,9 @@ interface PosContextValue {
   auditLogs: AuditLog[];
 
   // Auth & Seed
+  needsSetup: boolean;
+  allowDemoSeed: boolean;
+  setupInitialAdmin: (input: { name: string; username: string; password: string; storeName?: string }) => Promise<void>;
   login: (username: string, password: string) => Promise<void>;
   logout: () => Promise<void>;
   changePassword: (currentPassword: string, newPassword: string) => Promise<boolean>;
@@ -208,6 +211,8 @@ const PosContext = createContext<PosContextValue | null>(null);
 export function PosProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [authReady, setAuthReady] = useState(false);
+  const [needsSetup, setNeedsSetup] = useState(false);
+  const [allowDemoSeed, setAllowDemoSeed] = useState(false);
   const [previewRole, setPreviewRoleState] = useState<StaffRole | null>(null);
 
   const [loadingData, setLoadingData] = useState(false);
@@ -309,16 +314,21 @@ export function PosProvider({ children }: { children: React.ReactNode }) {
     }
   }, [clearCollections, notify]);
 
-  // Check existing session on mount
+  // Check setup status & existing session on mount
   useEffect(() => {
     let active = true;
     const checkSession = async () => {
       try {
-        const res = await apiRequest<{ user: AuthUser | null }>('/api/auth/me');
+        const [statusRes, meRes] = await Promise.all([
+          apiRequest<{ needsSetup: boolean; allowDemoSeed: boolean }>('/api/auth/setup-status'),
+          apiRequest<{ user: AuthUser | null }>('/api/auth/me'),
+        ]);
         if (!active) return;
-        setUser(res.user);
-        if (res.user) {
-          applyInitialNav(res.user);
+        setNeedsSetup(Boolean(statusRes.needsSetup));
+        setAllowDemoSeed(Boolean(statusRes.allowDemoSeed));
+        setUser(meRes.user);
+        if (meRes.user) {
+          applyInitialNav(meRes.user);
         }
       } catch {
         if (!active) return;
@@ -390,6 +400,18 @@ export function PosProvider({ children }: { children: React.ReactNode }) {
   );
 
   // Auth actions
+  const setupInitialAdmin = async (input: { name: string; username: string; password: string; storeName?: string }) => {
+    const res = await apiRequest<{ user: AuthUser }>('/api/auth/setup', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+    setNeedsSetup(false);
+    setPreviewRoleState(null);
+    setUser(res.user);
+    applyInitialNav(res.user);
+    notify(`Akun admin "${res.user.username}" berhasil dibuat. Selamat datang!`);
+  };
+
   const login = async (username: string, password: string) => {
     const res = await apiRequest<{ user: AuthUser }>('/api/auth/login', {
       method: 'POST',
@@ -902,6 +924,9 @@ export function PosProvider({ children }: { children: React.ReactNode }) {
         staff,
         salesVisits,
         auditLogs,
+        needsSetup,
+        allowDemoSeed,
+        setupInitialAdmin,
         login,
         logout,
         changePassword,

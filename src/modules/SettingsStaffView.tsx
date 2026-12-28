@@ -22,7 +22,7 @@ const ALL_MODULES = [
 const ROLE_DEFAULTS: Record<StaffRole, string[]> = ROLE_DEFAULT_PERMISSIONS;
 
 export function SettingsStaffView() {
-  const { settings, staff, auditLogs, saveSettings, saveStaff, deleteStaff, changePassword, loadDemoData, seeding } = usePos();
+  const { settings, staff, auditLogs, saveSettings, saveStaff, deleteStaff, changePassword, loadDemoData, allowDemoSeed, seeding } = usePos();
   const [tab, setTab] = useState<'store' | 'staff' | 'audit'>('store');
 
   const [storeForm, setStoreForm] = useState({
@@ -104,7 +104,7 @@ export function SettingsStaffView() {
           ))}
         </div>
 
-        {!settings?.demoSeeded && (
+        {allowDemoSeed && !settings?.demoSeeded && (
           <button
             type="button"
             disabled={seeding}

@@ -1,5 +1,6 @@
 import {
-  db,
+  createUser,
+  getUserByUsername,
   hashPassword,
   logAudit,
   nowIso,
@@ -17,9 +18,9 @@ const COFFEE_IMAGES = {
   grosirDus: '/src/assets/images/kopi_paket_grosir_dus_1797814798167.jpg',
 };
 
-export function seedDemoData(actor: PublicUser): void {
-  withTransaction(() => {
-    putDoc('settings', 'main', {
+export async function seedDemoData(actor: PublicUser): Promise<void> {
+  await withTransaction(async () => {
+    await putDoc('settings', 'main', {
       ownerId: 'local',
       storeName: 'Kopi Rakyat Indonesia',
       tagline: 'Distributor & Roastery Kopi Bubuk Pasuruan',
@@ -42,7 +43,9 @@ export function seedDemoData(actor: PublicUser): void {
       { id: 'cat_bld', name: 'House Blend Warkop', description: 'Racikan kopi bubuk ekonomis & kental khusus warung kopi Pandaan' },
       { id: 'cat_gro', name: 'Paket Grosir & Bal', description: 'Kemasan karton/bal untuk agen, toko kelontong, dan reseller' },
     ];
-    categories.forEach((c) => putDoc('categories', c.id, { ownerId: 'local', name: c.name, description: c.description }));
+    for (const c of categories) {
+      await putDoc('categories', c.id, { ownerId: 'local', name: c.name, description: c.description });
+    }
 
     const units = [
       { id: 'unit_250g', name: 'Pouch 250 Gram', symbol: '250g', groupName: 'Berat Kopi', baseGrams: 250 },
@@ -51,23 +54,23 @@ export function seedDemoData(actor: PublicUser): void {
       { id: 'unit_bal5', name: 'Bal Grosir 5 Kg', symbol: 'Bal 5kg', groupName: 'Kemasan Grosir', baseGrams: 5000 },
       { id: 'unit_dus10', name: 'Dus Distributor 10 Kg', symbol: 'Dus 10kg', groupName: 'Kemasan Grosir', baseGrams: 10000 },
     ];
-    units.forEach((u) =>
-      putDoc('units', u.id, {
+    for (const u of units) {
+      await putDoc('units', u.id, {
         ownerId: 'local',
         name: u.name,
         symbol: u.symbol,
         groupName: u.groupName,
         baseGrams: u.baseGrams,
-      })
-    );
+      });
+    }
 
     const taxes = [
       { id: 'tax_ppn11', name: 'PPN 11%', rate: 11, taxType: 'exclusive', active: true },
       { id: 'tax_zero', name: 'Bebas Pajak / UMKM (0%)', rate: 0, taxType: 'exclusive', active: true },
     ];
-    taxes.forEach((t) =>
-      putDoc('taxes', t.id, { ownerId: 'local', name: t.name, rate: t.rate, taxType: t.taxType, active: t.active })
-    );
+    for (const t of taxes) {
+      await putDoc('taxes', t.id, { ownerId: 'local', name: t.name, rate: t.rate, taxType: t.taxType, active: t.active });
+    }
 
     const accounts = [
       { id: 'acc_1010', code: '1010', name: 'Cash on Hand (Kas Prigen)', accountType: 'Asset', balance: 14500000 },
@@ -82,15 +85,15 @@ export function seedDemoData(actor: PublicUser): void {
       { id: 'acc_6010', code: '6010', name: 'Operating Expenses (Roastery & Listrik)', accountType: 'Expense', balance: 1850000 },
       { id: 'acc_6020', code: '6020', name: 'Logistics & Delivery Expense', accountType: 'Expense', balance: 950000 },
     ];
-    accounts.forEach((a) =>
-      putDoc('accounts', a.id, {
+    for (const a of accounts) {
+      await putDoc('accounts', a.id, {
         ownerId: 'local',
         code: a.code,
         name: a.name,
         accountType: a.accountType,
         balance: a.balance,
-      })
-    );
+      });
+    }
 
     const coupons = [
       {
@@ -118,7 +121,9 @@ export function seedDemoData(actor: PublicUser): void {
         active: true,
       },
     ];
-    coupons.forEach((cp) => putDoc('coupons', cp.id, { ownerId: 'local', ...cp }));
+    for (const cp of coupons) {
+      await putDoc('coupons', cp.id, { ownerId: 'local', ...cp });
+    }
 
     // Demo staff accounts with username & password (inserted only if username doesn't exist yet)
     const demoStaff: {
@@ -135,22 +140,19 @@ export function seedDemoData(actor: PublicUser): void {
     ];
     const now = nowIso();
     for (const s of demoStaff) {
-      const exists = db.prepare('SELECT id FROM users WHERE username = ?').get(s.username);
+      const exists = await getUserByUsername(s.username);
       if (!exists) {
-        db.prepare(
-          `INSERT INTO users (id, username, password_hash, name, role, branch, permissions, active, is_owner, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?)`
-        ).run(
-          s.id,
-          s.username,
-          hashPassword(s.password),
-          s.name,
-          s.role,
-          s.branch,
-          JSON.stringify(ROLE_DEFAULT_PERMISSIONS[s.role]),
-          now,
-          now
-        );
+        await createUser({
+          id: s.id,
+          username: s.username,
+          passwordHash: hashPassword(s.password),
+          name: s.name,
+          role: s.role,
+          branch: s.branch,
+          permissions: ROLE_DEFAULT_PERMISSIONS[s.role],
+          active: true,
+          isOwner: false,
+        });
       }
     }
 
@@ -372,7 +374,9 @@ export function seedDemoData(actor: PublicUser): void {
         active: true,
       },
     ];
-    products.forEach((p) => putDoc('products', p.id, { ownerId: 'local', ...p }));
+    for (const p of products) {
+      await putDoc('products', p.id, { ownerId: 'local', ...p });
+    }
 
     const suppliers = [
       {
@@ -406,7 +410,9 @@ export function seedDemoData(actor: PublicUser): void {
         payableBalance: 0,
       },
     ];
-    suppliers.forEach((s) => putDoc('suppliers', s.id, { ownerId: 'local', ...s }));
+    for (const s of suppliers) {
+      await putDoc('suppliers', s.id, { ownerId: 'local', ...s });
+    }
 
     const customers = [
       {
@@ -500,10 +506,12 @@ export function seedDemoData(actor: PublicUser): void {
         debtBalance: 0,
       },
     ];
-    customers.forEach((c) => putDoc('customers', c.id, { ownerId: 'local', ...c }));
+    for (const c of customers) {
+      await putDoc('customers', c.id, { ownerId: 'local', ...c });
+    }
 
     // Open Cash Register
-    putDoc('registers', 'reg_demo_open', {
+    await putDoc('registers', 'reg_demo_open', {
       ownerId: 'local',
       name: 'Shift Pagi — Kasir Pusat Prigen',
       branch: 'Prigen (Pusat)',
@@ -537,7 +545,7 @@ export function seedDemoData(actor: PublicUser): void {
     });
 
     // Sample Orders
-    putDoc('orders', 'ord_demo_1', {
+    await putDoc('orders', 'ord_demo_1', {
       ownerId: 'local',
       code: 'INV-PRG-DEMO-01',
       orderType: 'wholesale',
@@ -592,7 +600,7 @@ export function seedDemoData(actor: PublicUser): void {
       note: 'Pesanan rutin mingguan kafe',
     });
 
-    putDoc('orders', 'ord_demo_2', {
+    await putDoc('orders', 'ord_demo_2', {
       ownerId: 'local',
       code: 'INV-PRG-DEMO-02',
       orderType: 'delivery',
@@ -635,6 +643,6 @@ export function seedDemoData(actor: PublicUser): void {
       note: 'Kirim rutin rute Pandaan',
     });
 
-    logAudit(actor, 'SEED_DEMO', 'Sistem', 'Data Contoh Kopi Prigen', 'Memuat katalog, supplier, pelanggan, COA, dan akun staf demo.');
+    await logAudit(actor, 'SEED_DEMO', 'Sistem', 'Data Contoh Kopi Prigen', 'Memuat katalog, supplier, pelanggan, COA, dan akun staf demo.');
   });
 }

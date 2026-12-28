@@ -1,5 +1,6 @@
 import { useRef, useState } from 'react';
 import { Camera, ExternalLink, ImagePlus, Loader2, LocateFixed, MapPin, Trash2, X } from 'lucide-react';
+import { apiRequest } from '../lib/api';
 import {
   captureCurrentGps,
   compressStorePhoto,
@@ -33,8 +34,16 @@ export function CustomerLocationFields({ value, onChange, compact = false }: Cus
     setCompressing(true);
     try {
       const dataUrl = await compressStorePhoto(file);
-      onChange({ ...value, storePhotoUrl: dataUrl });
-      setStatusMsg('Foto tampak depan siap disimpan (otomatis dikompres).');
+      const uploaded = await apiRequest<{ url: string; storage: string }>('/api/upload/store-photo', {
+        method: 'POST',
+        body: JSON.stringify({ dataUrl }),
+      });
+      onChange({ ...value, storePhotoUrl: uploaded.url });
+      setStatusMsg(
+        uploaded.storage === 'vercel-blob'
+          ? 'Foto tampak depan berhasil diunggah ke Cloud Storage.'
+          : 'Foto tampak depan siap disimpan (otomatis dikompres).'
+      );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Gagal memproses foto.');
     } finally {

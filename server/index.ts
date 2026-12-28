@@ -1,33 +1,39 @@
+import { put as putBlob } from '@vercel/blob';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
   clampStr,
+  countUsers,
   createSession,
-  db,
+  createUser,
   deleteDoc,
   deleteSession,
-  ensureInitialAdmin,
+  deleteUser,
+  deleteUserSessions,
+  ensureDbReady,
   genId,
   genInvoiceCode,
-  getDbPath,
+  getDbInfo,
   getDoc,
+  getUserById,
   getUserBySessionToken,
+  getUserByUsername,
   hashPassword,
   listDocs,
+  listUsers,
   logAudit,
   nowIso,
   putDoc,
   ROLE_DEFAULT_PERMISSIONS,
   toPublicUser,
+  updateUser,
+  updateUserPassword,
   verifyPassword,
   withTransaction,
   type PublicUser,
-  type UserRow,
 } from './db.ts';
 import { seedDemoData } from './seed.ts';
-
-ensureInitialAdmin();
 
 const app = express();
 app.use(express.json({ limit: '5mb' }));
@@ -37,6 +43,53 @@ const SESSION_COOKIE = 'arjunopos_session';
 interface AuthedRequest extends Request {
   user?: PublicUser;
   sessionToken?: string;
+}
+
+type AsyncRouteHandler = (req: AuthedRequest, res: Response, next: NextFunction) => Promise<void> | void;
+
+function asyncHandler(fn: AsyncRouteHandler) {
+  return (req: AuthedRequest, res: Response, next: NextFunction): void => {
+    Promise.resolve(fn(req, res, next)).catch(next);
+  };
+}
+
+function isDemoSeedAllowed(): boolean {
+  if (process.env.ALLOW_DEMO_SEED === 'true') return true;
+  if (process.env.ALLOW_DEMO_SEED === 'false') return false;
+  return !process.env.VERCEL && process.env.NODE_ENV !== 'production';
+}
+
+// Lightweight per-IP login rate limiter (max 10 failed attempts / 15 min)
+const loginFailures = new Map<string, { count: number; resetAt: number }>();
+
+function getClientIp(req: Request): string {
+  const xff = req.headers['x-forwarded-for'];
+  if (typeof xff === 'string' && xff.trim()) return xff.split(',')[0].trim();
+  return req.socket.remoteAddress || 'unknown';
+}
+
+function checkLoginRateLimit(ip: string): number {
+  const rec = loginFailures.get(ip);
+  if (!rec) return 0;
+  if (Date.now() > rec.resetAt) {
+    loginFailures.delete(ip);
+    return 0;
+  }
+  return rec.count >= 10 ? Math.ceil((rec.resetAt - Date.now()) / 1000) : 0;
+}
+
+function recordLoginFailure(ip: string): void {
+  const now = Date.now();
+  const rec = loginFailures.get(ip);
+  if (!rec || now > rec.resetAt) {
+    loginFailures.set(ip, { count: 1, resetAt: now + 15 * 60 * 1000 });
+  } else {
+    rec.count += 1;
+  }
+}
+
+function clearLoginFailures(ip: string): void {
+  loginFailures.delete(ip);
 }
 
 function parseCookies(header?: string): Record<string, string> {
@@ -78,9 +131,9 @@ function extractToken(req: Request): string {
   return '';
 }
 
-function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
+const requireAuth = asyncHandler(async (req: AuthedRequest, res: Response, next: NextFunction) => {
   const token = extractToken(req);
-  const user = getUserBySessionToken(token);
+  const user = await getUserBySessionToken(token);
   if (!user) {
     res.status(401).json({ error: 'Sesi tidak valid atau sudah berakhir. Silakan login kembali.' });
     return;
@@ -88,7 +141,7 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): voi
   req.user = user;
   req.sessionToken = token;
   next();
-}
+});
 
 function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction): void {
   if (!req.user || (req.user.role !== 'admin' && !req.user.isOwner)) {
@@ -98,161 +151,339 @@ function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction): vo
   next();
 }
 
-function findAccountByCode(code: string): (Record<string, unknown> & { id: string; balance: number; code: string }) | null {
-  const accounts = listDocs<{ code: string; balance: number }>('accounts', 200);
-  return (accounts.find((a) => a.code === code) as (Record<string, unknown> & { id: string; balance: number; code: string }) | undefined) || null;
+async function findAccountByCode(
+  code: string
+): Promise<(Record<string, unknown> & { id: string; balance: number; code: string }) | null> {
+  const accounts = await listDocs<{ code: string; balance: number }>('accounts', 200);
+  return (
+    (accounts.find((a) => a.code === code) as
+      | (Record<string, unknown> & { id: string; balance: number; code: string })
+      | undefined) || null
+  );
 }
 
-function adjustAccountBalance(code: string, delta: number, floorZero = false): void {
+async function adjustAccountBalance(code: string, delta: number, floorZero = false): Promise<void> {
   if (!delta) return;
-  const acc = findAccountByCode(code);
+  const acc = await findAccountByCode(code);
   if (!acc) return;
   const nextBal = floorZero ? Math.max(0, (Number(acc.balance) || 0) + delta) : (Number(acc.balance) || 0) + delta;
-  putDoc('accounts', acc.id, { ...acc, balance: Math.round(nextBal) });
+  await putDoc('accounts', acc.id, { ...acc, balance: Math.round(nextBal) });
 }
 
-function findOpenRegister(): (Record<string, unknown> & { id: string }) | null {
-  const regs = listDocs<{ status: string }>('registers', 50);
+async function findOpenRegister(): Promise<(Record<string, unknown> & { id: string }) | null> {
+  const regs = await listDocs<{ status: string }>('registers', 50);
   return regs.find((r) => r.status === 'open') || null;
 }
 
 // --- Health ---
-app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, db: path.basename(getDbPath()) });
-});
+app.get(
+  '/api/health',
+  asyncHandler(async (_req, res) => {
+    await ensureDbReady();
+    const dbInfo = getDbInfo();
+    res.json({
+      ok: true,
+      dbDriver: dbInfo.driver,
+      blobEnabled: Boolean(process.env.BLOB_READ_WRITE_TOKEN),
+      allowDemoSeed: isDemoSeedAllowed(),
+    });
+  })
+);
+
+// --- First-Time Admin Setup Status & Creation ---
+app.get(
+  '/api/auth/setup-status',
+  asyncHandler(async (_req, res) => {
+    await ensureDbReady();
+    const totalUsers = await countUsers();
+    res.json({
+      needsSetup: totalUsers === 0,
+      allowDemoSeed: isDemoSeedAllowed(),
+      dbDriver: getDbInfo().driver,
+      blobEnabled: Boolean(process.env.BLOB_READ_WRITE_TOKEN),
+    });
+  })
+);
+
+app.post(
+  '/api/auth/setup',
+  asyncHandler(async (req, res) => {
+    await ensureDbReady();
+    const totalUsers = await countUsers();
+    if (totalUsers > 0) {
+      res.status(403).json({ error: 'Setup awal sudah selesai. Akun admin sudah terdaftar.' });
+      return;
+    }
+
+    const name = clampStr(req.body?.name, 100);
+    const username = clampStr(req.body?.username, 40).toLowerCase();
+    const password = String(req.body?.password ?? '');
+    const storeName = clampStr(req.body?.storeName, 120);
+
+    if (!name || !username) {
+      res.status(400).json({ error: 'Nama lengkap dan username wajib diisi.' });
+      return;
+    }
+    if (!/^[a-z0-9._-]{3,40}$/.test(username)) {
+      res.status(400).json({ error: 'Username harus 3-40 karakter (huruf kecil, angka, titik, garis bawah, atau strip).' });
+      return;
+    }
+    if (password.length < 8) {
+      res.status(400).json({ error: 'Password admin minimal 8 karakter.' });
+      return;
+    }
+
+    const row = await createUser({
+      id: 'usr_admin',
+      username,
+      passwordHash: hashPassword(password),
+      name,
+      role: 'admin',
+      branch: 'Prigen (Pusat)',
+      permissions: ROLE_DEFAULT_PERMISSIONS.admin,
+      active: true,
+      isOwner: true,
+    });
+
+    if (storeName) {
+      const curr = (await getDoc<Record<string, unknown>>('settings', 'main')) || {};
+      await putDoc('settings', 'main', { ...curr, ownerId: 'local', storeName });
+    }
+
+    const { token } = await createSession(row.id);
+    setSessionCookie(res, token);
+    const user = toPublicUser(row);
+    await logAudit(user, 'SETUP_ADMIN', 'Sistem', user.username, 'Membuat akun pemilik/admin pertama kali');
+    res.json({ user });
+  })
+);
 
 // --- Auth Endpoints ---
-app.post('/api/auth/login', (req, res) => {
-  const username = clampStr(req.body?.username, 60).toLowerCase();
-  const password = String(req.body?.password ?? '');
-  if (!username || !password) {
-    res.status(400).json({ error: 'Username dan password wajib diisi.' });
-    return;
-  }
+app.post(
+  '/api/auth/login',
+  asyncHandler(async (req, res) => {
+    const ip = getClientIp(req);
+    const retryAfterSec = checkLoginRateLimit(ip);
+    if (retryAfterSec > 0) {
+      res.status(429).json({
+        error: `Terlalu banyak percobaan login gagal. Coba lagi dalam ${Math.ceil(retryAfterSec / 60)} menit.`,
+      });
+      return;
+    }
 
-  const row = db.prepare('SELECT * FROM users WHERE username = ?').get(username) as UserRow | undefined;
-  if (!row || !verifyPassword(password, row.password_hash)) {
-    res.status(401).json({ error: 'Username atau password salah.' });
-    return;
-  }
-  if (row.active !== 1) {
-    res.status(403).json({ error: 'Akun Anda sedang dinonaktifkan. Hubungi Admin.' });
-    return;
-  }
+    const username = clampStr(req.body?.username, 60).toLowerCase();
+    const password = String(req.body?.password ?? '');
+    if (!username || !password) {
+      res.status(400).json({ error: 'Username dan password wajib diisi.' });
+      return;
+    }
 
-  const { token } = createSession(row.id);
-  setSessionCookie(res, token);
-  const user = toPublicUser(row);
-  res.json({ user });
-});
+    const row = await getUserByUsername(username);
+    if (!row || !verifyPassword(password, row.password_hash)) {
+      recordLoginFailure(ip);
+      res.status(401).json({ error: 'Username atau password salah.' });
+      return;
+    }
+    if (Number(row.active) !== 1) {
+      res.status(403).json({ error: 'Akun Anda sedang dinonaktifkan. Hubungi Admin.' });
+      return;
+    }
 
-app.post('/api/auth/logout', (req: AuthedRequest, res) => {
-  const token = extractToken(req);
-  if (token) deleteSession(token);
-  clearSessionCookie(res);
-  res.json({ ok: true });
-});
+    clearLoginFailures(ip);
+    const { token } = await createSession(row.id);
+    setSessionCookie(res, token);
+    const user = toPublicUser(row);
+    res.json({ user });
+  })
+);
 
-app.get('/api/auth/me', (req: AuthedRequest, res) => {
-  const token = extractToken(req);
-  const user = token ? getUserBySessionToken(token) : null;
-  res.json({ user: user || null });
-});
+app.post(
+  '/api/auth/logout',
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const token = extractToken(req);
+    if (token) await deleteSession(token);
+    clearSessionCookie(res);
+    res.json({ ok: true });
+  })
+);
 
-app.post('/api/auth/change-password', requireAuth, (req: AuthedRequest, res) => {
-  const currentPassword = String(req.body?.currentPassword ?? '');
-  const newPassword = String(req.body?.newPassword ?? '');
-  if (!currentPassword || newPassword.length < 4) {
-    res.status(400).json({ error: 'Password baru minimal 4 karakter.' });
-    return;
-  }
-  const row = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user!.id) as UserRow | undefined;
-  if (!row || !verifyPassword(currentPassword, row.password_hash)) {
-    res.status(400).json({ error: 'Password saat ini tidak sesuai.' });
-    return;
-  }
-  db.prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?').run(
-    hashPassword(newPassword),
-    nowIso(),
-    row.id
-  );
-  logAudit(req.user!, 'UBAH_PASSWORD', 'Pengguna', req.user!.username, 'Mengubah password akun sendiri');
-  res.json({ ok: true });
-});
+app.get(
+  '/api/auth/me',
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const token = extractToken(req);
+    const user = token ? await getUserBySessionToken(token) : null;
+    res.json({ user: user || null });
+  })
+);
+
+app.post(
+  '/api/auth/change-password',
+  requireAuth,
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const currentPassword = String(req.body?.currentPassword ?? '');
+    const newPassword = String(req.body?.newPassword ?? '');
+    if (!currentPassword || newPassword.length < 6) {
+      res.status(400).json({ error: 'Password baru minimal 6 karakter.' });
+      return;
+    }
+    const row = await getUserById(req.user!.id);
+    if (!row || !verifyPassword(currentPassword, row.password_hash)) {
+      res.status(400).json({ error: 'Password saat ini tidak sesuai.' });
+      return;
+    }
+    await updateUserPassword(row.id, hashPassword(newPassword));
+    await logAudit(req.user!, 'UBAH_PASSWORD', 'Pengguna', req.user!.username, 'Mengubah password akun sendiri');
+    res.json({ ok: true });
+  })
+);
+
+// --- Store Photo Upload (Vercel Blob in production, inline fallback locally) ---
+app.post(
+  '/api/upload/store-photo',
+  requireAuth,
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const dataUrl = String(req.body?.dataUrl || '').trim();
+    if (!dataUrl.startsWith('data:image/')) {
+      res.status(400).json({ error: 'Format gambar tidak valid.' });
+      return;
+    }
+    const match = dataUrl.match(/^data:(image\/(?:jpeg|jpg|png|webp));base64,([A-Za-z0-9+/=]+)$/);
+    if (!match) {
+      res.status(400).json({ error: 'Hanya mendukung format JPEG, PNG, atau WebP.' });
+      return;
+    }
+    const contentType = match[1] === 'image/jpg' ? 'image/jpeg' : match[1];
+    const buffer = Buffer.from(match[2], 'base64');
+    if (buffer.length > 2 * 1024 * 1024) {
+      res.status(400).json({ error: 'Ukuran gambar maksimal 2 MB.' });
+      return;
+    }
+
+    if (process.env.BLOB_READ_WRITE_TOKEN) {
+      const ext = contentType === 'image/png' ? 'png' : contentType === 'image/webp' ? 'webp' : 'jpg';
+      const key = `store-photos/${genId('toko')}.${ext}`;
+      const blob = await putBlob(key, buffer, {
+        access: 'public',
+        contentType,
+        addRandomSuffix: true,
+      });
+      res.json({ url: blob.url, storage: 'vercel-blob' });
+      return;
+    }
+
+    res.json({ url: dataUrl, storage: 'inline' });
+  })
+);
 
 // --- Bootstrap (All Data) ---
-app.get('/api/bootstrap', requireAuth, (req: AuthedRequest, res) => {
-  const settings = getDoc('settings', 'main');
-  const categories = listDocs('categories', 200);
-  const units = listDocs('units', 200);
-  const products = listDocs('products', 1000);
-  const stockMovements = listDocs('stockMovements', 500);
-  const suppliers = listDocs('suppliers', 300);
-  const procurements = listDocs('procurements', 500);
-  const customers = listDocs('customers', 1000);
-  const coupons = listDocs('coupons', 200);
-  const orders = listDocs('orders', 1000);
-  const registers = listDocs('registers', 200);
-  const taxes = listDocs('taxes', 100);
-  const accounts = listDocs<{ code: string }>('accounts', 200).sort((a, b) => a.code.localeCompare(b.code));
-  const expenses = listDocs('expenses', 500);
-  const salesVisits = listDocs('salesVisits', 500);
-  const auditLogs = listDocs('auditLogs', 300);
+app.get(
+  '/api/bootstrap',
+  requireAuth,
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const [
+      settings,
+      categories,
+      units,
+      products,
+      stockMovements,
+      suppliers,
+      procurements,
+      customers,
+      coupons,
+      orders,
+      registers,
+      taxes,
+      rawAccounts,
+      expenses,
+      salesVisits,
+      auditLogs,
+    ] = await Promise.all([
+      getDoc('settings', 'main'),
+      listDocs('categories', 200),
+      listDocs('units', 200),
+      listDocs('products', 1000),
+      listDocs('stockMovements', 500),
+      listDocs('suppliers', 300),
+      listDocs('procurements', 500),
+      listDocs('customers', 1000),
+      listDocs('coupons', 200),
+      listDocs('orders', 1000),
+      listDocs('registers', 200),
+      listDocs('taxes', 100),
+      await listDocs<{ code: string }>('accounts', 200),
+      listDocs('expenses', 500),
+      listDocs('salesVisits', 500),
+      listDocs('auditLogs', 300),
+    ]);
+    const accounts = rawAccounts.sort((a, b) => a.code.localeCompare(b.code));
 
-  const isAdmin = req.user!.role === 'admin' || req.user!.isOwner;
-  const staffRows = isAdmin
-    ? (db.prepare('SELECT * FROM users ORDER BY is_owner DESC, created_at ASC').all() as unknown as UserRow[])
-    : [];
-  const staff = staffRows.map((r) => {
-    const pub = toPublicUser(r);
-    return {
-      id: pub.id,
-      ownerId: 'local',
-      name: pub.name,
-      username: pub.username,
-      email: pub.username,
-      role: pub.role,
-      branch: pub.branch,
-      active: pub.active,
-      isOwner: pub.isOwner,
-      permissions: pub.permissions,
-      createdAt: pub.createdAt,
-      updatedAt: pub.updatedAt,
-    };
-  });
+    const isAdmin = req.user!.role === 'admin' || req.user!.isOwner;
+    const staffRows = isAdmin ? await listUsers() : [];
+    const staff = staffRows.map((r) => {
+      const pub = toPublicUser(r);
+      return {
+        id: pub.id,
+        ownerId: 'local',
+        name: pub.name,
+        username: pub.username,
+        email: pub.username,
+        role: pub.role,
+        branch: pub.branch,
+        active: pub.active,
+        isOwner: pub.isOwner,
+        permissions: pub.permissions,
+        createdAt: pub.createdAt,
+        updatedAt: pub.updatedAt,
+      };
+    });
 
-  res.json({
-    settings,
-    categories,
-    units,
-    products,
-    stockMovements,
-    suppliers,
-    procurements,
-    customers,
-    coupons,
-    orders,
-    registers,
-    taxes,
-    accounts,
-    expenses,
-    staff,
-    salesVisits,
-    auditLogs,
-  });
-});
+    res.json({
+      settings,
+      categories,
+      units,
+      products,
+      stockMovements,
+      suppliers,
+      procurements,
+      customers,
+      coupons,
+      orders,
+      registers,
+      taxes,
+      accounts,
+      expenses,
+      staff,
+      salesVisits,
+      auditLogs,
+      meta: {
+        allowDemoSeed: isDemoSeedAllowed(),
+        dbDriver: getDbInfo().driver,
+        blobEnabled: Boolean(process.env.BLOB_READ_WRITE_TOKEN),
+      },
+    });
+  })
+);
 
 // --- Demo Seed ---
-app.post('/api/seed', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
-  seedDemoData(req.user!);
-  res.json({ ok: true });
-});
+app.post(
+  '/api/seed',
+  requireAuth,
+  requireAdmin,
+  asyncHandler(async (req: AuthedRequest, res) => {
+    if (!isDemoSeedAllowed()) {
+      res.status(403).json({ error: 'Fitur Muat Data Contoh dinonaktifkan di environment produksi.' });
+      return;
+    }
+    await seedDemoData(req.user!);
+    res.json({ ok: true });
+  })
+);
 
 // --- Settings ---
-app.put('/api/settings', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
-  const curr: Record<string, unknown> = getDoc<Record<string, unknown>>('settings', 'main') || {};
+app.put('/api/settings', requireAuth, requireAdmin, asyncHandler(async (req: AuthedRequest, res) => {
+  const curr: Record<string, unknown> = await getDoc<Record<string, unknown>>('settings', 'main') || {};
   const body = req.body || {};
-  const saved = putDoc('settings', 'main', {
+  const saved = await putDoc('settings', 'main', {
     ownerId: 'local',
     storeName: clampStr(body.storeName ?? curr.storeName ?? 'Kopi Rakyat Indonesia', 120),
     tagline: clampStr(body.tagline ?? curr.tagline ?? '', 160),
@@ -266,32 +497,32 @@ app.put('/api/settings', requireAuth, requireAdmin, (req: AuthedRequest, res) =>
     pointsPerRupiah: Math.max(1000, Number(body.pointsPerRupiah ?? curr.pointsPerRupiah ?? 10000) || 10000),
     demoSeeded: Boolean(body.demoSeeded ?? curr.demoSeeded ?? false),
   });
-  logAudit(req.user!, 'UBAH_PENGATURAN', 'Pengaturan', String(saved.storeName), 'Memperbarui profil & konfigurasi toko');
+  await logAudit(req.user!, 'UBAH_PENGATURAN', 'Pengaturan', String(saved.storeName), 'Memperbarui profil & konfigurasi toko');
   res.json(saved);
-});
+}));
 
 // --- Categories ---
-app.post('/api/categories', requireAuth, (req: AuthedRequest, res) => {
+app.post('/api/categories', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
   const b = req.body || {};
   const id = b.id || genId('cat');
-  const saved = putDoc('categories', id, {
+  const saved = await putDoc('categories', id, {
     ownerId: 'local',
     name: clampStr(b.name, 80),
     description: clampStr(b.description, 200),
   });
   res.json(saved);
-});
+}));
 
-app.delete('/api/categories/:id', requireAuth, (req, res) => {
-  deleteDoc('categories', String(req.params.id));
+app.delete('/api/categories/:id', requireAuth, asyncHandler(async (req, res) => {
+  await deleteDoc('categories', String(req.params.id));
   res.json({ ok: true });
-});
+}));
 
 // --- Units ---
-app.post('/api/units', requireAuth, (req, res) => {
+app.post('/api/units', requireAuth, asyncHandler(async (req, res) => {
   const b = req.body || {};
   const id = b.id || genId('unit');
-  const saved = putDoc('units', id, {
+  const saved = await putDoc('units', id, {
     ownerId: 'local',
     name: clampStr(b.name, 60),
     symbol: clampStr(b.symbol, 20),
@@ -299,18 +530,18 @@ app.post('/api/units', requireAuth, (req, res) => {
     baseGrams: Math.max(1, Number(b.baseGrams) || 1000),
   });
   res.json(saved);
-});
+}));
 
-app.delete('/api/units/:id', requireAuth, (req, res) => {
-  deleteDoc('units', String(req.params.id));
+app.delete('/api/units/:id', requireAuth, asyncHandler(async (req, res) => {
+  await deleteDoc('units', String(req.params.id));
   res.json({ ok: true });
-});
+}));
 
 // --- Products ---
-app.post('/api/products', requireAuth, (req: AuthedRequest, res) => {
+app.post('/api/products', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
   const b = req.body || {};
   const id = b.id || genId('prd');
-  const saved = putDoc('products', id, {
+  const saved = await putDoc('products', id, {
     ownerId: 'local',
     sku: clampStr(b.sku, 40),
     barcode: clampStr(b.barcode, 40),
@@ -334,20 +565,20 @@ app.post('/api/products', requireAuth, (req: AuthedRequest, res) => {
     bundleNote: clampStr(b.bundleNote, 200),
     active: b.active !== false,
   });
-  logAudit(req.user!, b.id ? 'UBAH_PRODUK' : 'TAMBAH_PRODUK', 'Inventori', String(saved.name), `SKU ${saved.sku}`);
+  await logAudit(req.user!, b.id ? 'UBAH_PRODUK' : 'TAMBAH_PRODUK', 'Inventori', String(saved.name), `SKU ${saved.sku}`);
   res.json(saved);
-});
+}));
 
-app.delete('/api/products/:id', requireAuth, (req: AuthedRequest, res) => {
-  const existing = getDoc<{ name: string }>('products', String(req.params.id));
-  deleteDoc('products', String(req.params.id));
+app.delete('/api/products/:id', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
+  const existing = await getDoc<{ name: string }>('products', String(req.params.id));
+  await deleteDoc('products', String(req.params.id));
   if (existing) {
-    logAudit(req.user!, 'HAPUS_PRODUK', 'Inventori', existing.name, `Menghapus produk ${existing.name}`);
+    await logAudit(req.user!, 'HAPUS_PRODUK', 'Inventori', existing.name, `Menghapus produk ${existing.name}`);
   }
   res.json({ ok: true });
-});
+}));
 
-app.post('/api/products/:id/adjust-stock', requireAuth, (req: AuthedRequest, res) => {
+app.post('/api/products/:id/adjust-stock', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
   const productId = String(req.params.id);
   const movementType = String(req.body?.movementType || 'adjustment_add');
   const quantity = Math.max(0, Number(req.body?.quantity) || 0);
@@ -357,15 +588,15 @@ app.post('/api/products/:id/adjust-stock', requireAuth, (req: AuthedRequest, res
     return;
   }
 
-  const result = withTransaction(() => {
-    const prod = getDoc<{ name: string; stock: number; purchasePrice: number }>('products', productId);
+  const result = await withTransaction(async () => {
+    const prod = await getDoc<{ name: string; stock: number; purchasePrice: number }>('products', productId);
     if (!prod) return null;
     const isSub = movementType === 'adjustment_sub' || movementType === 'damaged';
     const delta = isSub ? -quantity : quantity;
     const nextStock = Math.max(0, prod.stock + delta);
-    const updated = putDoc('products', productId, { ...prod, stock: nextStock });
+    const updated = await putDoc('products', productId, { ...prod, stock: nextStock });
     const refCode = genInvoiceCode('ADJ');
-    putDoc('stockMovements', genId('smv'), {
+    await putDoc('stockMovements', genId('smv'), {
       ownerId: 'local',
       productId,
       productName: clampStr(prod.name, 120),
@@ -378,7 +609,7 @@ app.post('/api/products/:id/adjust-stock', requireAuth, (req: AuthedRequest, res
       referenceCode: refCode,
       performedBy: req.user!.name,
     });
-    logAudit(req.user!, 'SESUAIKAN_STOK', 'Inventori', prod.name, `${delta >= 0 ? '+' : ''}${delta} (${prod.stock} -> ${nextStock})`);
+    await logAudit(req.user!, 'SESUAIKAN_STOK', 'Inventori', prod.name, `${delta >= 0 ? '+' : ''}${delta} (${prod.stock} -> ${nextStock})`);
     return updated;
   });
 
@@ -387,13 +618,13 @@ app.post('/api/products/:id/adjust-stock', requireAuth, (req: AuthedRequest, res
     return;
   }
   res.json(result);
-});
+}));
 
 // --- Suppliers ---
-app.post('/api/suppliers', requireAuth, (req, res) => {
+app.post('/api/suppliers', requireAuth, asyncHandler(async (req, res) => {
   const b = req.body || {};
   const id = b.id || genId('sup');
-  const saved = putDoc('suppliers', id, {
+  const saved = await putDoc('suppliers', id, {
     ownerId: 'local',
     name: clampStr(b.name, 120),
     contactPerson: clampStr(b.contactPerson, 80),
@@ -404,15 +635,15 @@ app.post('/api/suppliers', requireAuth, (req, res) => {
     payableBalance: Math.max(0, Number(b.payableBalance) || 0),
   });
   res.json(saved);
-});
+}));
 
-app.delete('/api/suppliers/:id', requireAuth, (req, res) => {
-  deleteDoc('suppliers', String(req.params.id));
+app.delete('/api/suppliers/:id', requireAuth, asyncHandler(async (req, res) => {
+  await deleteDoc('suppliers', String(req.params.id));
   res.json({ ok: true });
-});
+}));
 
 // --- Procurements ---
-app.post('/api/procurements', requireAuth, (req: AuthedRequest, res) => {
+app.post('/api/procurements', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
   const b = req.body || {};
   const items = Array.isArray(b.items) ? b.items : [];
   if (items.length === 0) {
@@ -420,17 +651,17 @@ app.post('/api/procurements', requireAuth, (req: AuthedRequest, res) => {
     return;
   }
 
-  const created = withTransaction(() => {
+  const created = await withTransaction(async () => {
     const id = genId('po');
     const code = genInvoiceCode('PO-PRG');
     const totalCost = items.reduce((s: number, it: { subtotal: number }) => s + (Number(it.subtotal) || 0), 0);
     const paidAmount = Math.min(totalCost, Math.max(0, Math.round(Number(b.paidAmount) || 0)));
     const paymentStatus = paidAmount >= totalCost ? 'paid' : paidAmount > 0 ? 'partial' : 'unpaid';
     const status = b.status === 'received' ? 'received' : b.status === 'draft' ? 'draft' : 'ordered';
-    const supplier = getDoc<{ name: string; totalPurchased: number; payableBalance: number }>('suppliers', String(b.supplierId));
+    const supplier = await getDoc<{ name: string; totalPurchased: number; payableBalance: number }>('suppliers', String(b.supplierId));
     const supplierName = clampStr(supplier?.name || b.supplierName || 'Supplier', 120);
 
-    const po = putDoc('procurements', id, {
+    const po = await putDoc('procurements', id, {
       ownerId: 'local',
       code,
       supplierId: String(b.supplierId || ''),
@@ -446,16 +677,16 @@ app.post('/api/procurements', requireAuth, (req: AuthedRequest, res) => {
     if (status === 'received') {
       const unpaid = Math.max(0, totalCost - paidAmount);
       for (const it of items) {
-        const prod = getDoc<{ name: string; stock: number; purchasePrice: number }>('products', String(it.productId));
+        const prod = await getDoc<{ name: string; stock: number; purchasePrice: number }>('products', String(it.productId));
         if (prod) {
           const qty = Math.max(0, Number(it.quantity) || 0);
           const nextStock = prod.stock + qty;
-          putDoc('products', prod.id, {
+          await putDoc('products', prod.id, {
             ...prod,
             stock: nextStock,
             purchasePrice: Number(it.unitCost) > 0 ? Math.round(Number(it.unitCost)) : prod.purchasePrice,
           });
-          putDoc('stockMovements', genId('smv'), {
+          await putDoc('stockMovements', genId('smv'), {
             ownerId: 'local',
             productId: prod.id,
             productName: prod.name,
@@ -471,13 +702,13 @@ app.post('/api/procurements', requireAuth, (req: AuthedRequest, res) => {
         }
       }
       if (supplier) {
-        putDoc('suppliers', supplier.id, {
+        await putDoc('suppliers', supplier.id, {
           ...supplier,
           totalPurchased: supplier.totalPurchased + totalCost,
           payableBalance: supplier.payableBalance + unpaid,
         });
       }
-      putDoc('expenses', genId('jrn'), {
+      await putDoc('expenses', genId('jrn'), {
         ownerId: 'local',
         entryType: 'procurement',
         referenceCode: code,
@@ -489,22 +720,22 @@ app.post('/api/procurements', requireAuth, (req: AuthedRequest, res) => {
         paymentMethod: unpaid > 0 ? 'Tempo' : 'Transfer Bank',
         recordedBy: req.user!.name,
       });
-      adjustAccountBalance('1200', totalCost);
-      if (paidAmount > 0) adjustAccountBalance('1020', -paidAmount);
-      if (unpaid > 0) adjustAccountBalance('2010', unpaid);
+      await adjustAccountBalance('1200', totalCost);
+      if (paidAmount > 0) await adjustAccountBalance('1020', -paidAmount);
+      if (unpaid > 0) await adjustAccountBalance('2010', unpaid);
     }
 
-    logAudit(req.user!, 'BUAT_PO', 'Pembelian', code, `PO ke ${supplierName} senilai Rp${totalCost.toLocaleString('id-ID')}`);
+    await logAudit(req.user!, 'BUAT_PO', 'Pembelian', code, `PO ke ${supplierName} senilai Rp${totalCost.toLocaleString('id-ID')}`);
     return po;
   });
 
   res.json(created);
-});
+}));
 
-app.post('/api/procurements/:id/receive', requireAuth, (req: AuthedRequest, res) => {
+app.post('/api/procurements/:id/receive', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
   const poId = String(req.params.id);
-  const result = withTransaction(() => {
-    const po = getDoc<{
+  const result = await withTransaction(async () => {
+    const po = await getDoc<{
       code: string;
       status: string;
       supplierId: string;
@@ -515,19 +746,19 @@ app.post('/api/procurements/:id/receive', requireAuth, (req: AuthedRequest, res)
     }>('procurements', poId);
     if (!po || po.status === 'received' || po.status === 'cancelled') return null;
 
-    const updated = putDoc('procurements', poId, { ...po, status: 'received' });
+    const updated = await putDoc('procurements', poId, { ...po, status: 'received' });
     const unpaid = Math.max(0, po.totalCost - po.paidAmount);
 
     for (const it of po.items) {
-      const prod = getDoc<{ name: string; stock: number; purchasePrice: number }>('products', it.productId);
+      const prod = await getDoc<{ name: string; stock: number; purchasePrice: number }>('products', it.productId);
       if (prod) {
         const nextStock = prod.stock + it.quantity;
-        putDoc('products', prod.id, {
+        await putDoc('products', prod.id, {
           ...prod,
           stock: nextStock,
           purchasePrice: it.unitCost > 0 ? Math.round(it.unitCost) : prod.purchasePrice,
         });
-        putDoc('stockMovements', genId('smv'), {
+        await putDoc('stockMovements', genId('smv'), {
           ownerId: 'local',
           productId: prod.id,
           productName: prod.name,
@@ -543,16 +774,16 @@ app.post('/api/procurements/:id/receive', requireAuth, (req: AuthedRequest, res)
       }
     }
 
-    const supplier = getDoc<{ totalPurchased: number; payableBalance: number }>('suppliers', po.supplierId);
+    const supplier = await getDoc<{ totalPurchased: number; payableBalance: number }>('suppliers', po.supplierId);
     if (supplier) {
-      putDoc('suppliers', supplier.id, {
+      await putDoc('suppliers', supplier.id, {
         ...supplier,
         totalPurchased: supplier.totalPurchased + po.totalCost,
         payableBalance: supplier.payableBalance + unpaid,
       });
     }
 
-    putDoc('expenses', genId('jrn'), {
+    await putDoc('expenses', genId('jrn'), {
       ownerId: 'local',
       entryType: 'procurement',
       referenceCode: po.code,
@@ -564,11 +795,11 @@ app.post('/api/procurements/:id/receive', requireAuth, (req: AuthedRequest, res)
       paymentMethod: unpaid > 0 ? 'Tempo' : 'Transfer Bank',
       recordedBy: req.user!.name,
     });
-    adjustAccountBalance('1200', po.totalCost);
-    if (po.paidAmount > 0) adjustAccountBalance('1020', -po.paidAmount);
-    if (unpaid > 0) adjustAccountBalance('2010', unpaid);
+    await adjustAccountBalance('1200', po.totalCost);
+    if (po.paidAmount > 0) await adjustAccountBalance('1020', -po.paidAmount);
+    if (unpaid > 0) await adjustAccountBalance('2010', unpaid);
 
-    logAudit(req.user!, 'TERIMA_PO', 'Pembelian', po.code, `Stok diterima dari ${po.supplierName}`);
+    await logAudit(req.user!, 'TERIMA_PO', 'Pembelian', po.code, `Stok diterima dari ${po.supplierName}`);
     return updated;
   });
 
@@ -577,17 +808,17 @@ app.post('/api/procurements/:id/receive', requireAuth, (req: AuthedRequest, res)
     return;
   }
   res.json(result);
-});
+}));
 
-app.post('/api/procurements/:id/pay', requireAuth, (req: AuthedRequest, res) => {
+app.post('/api/procurements/:id/pay', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
   const poId = String(req.params.id);
   const amount = Math.max(0, Math.round(Number(req.body?.amount) || 0));
   if (amount <= 0) {
     res.status(400).json({ error: 'Nominal pembayaran harus lebih dari 0.' });
     return;
   }
-  const result = withTransaction(() => {
-    const po = getDoc<{
+  const result = await withTransaction(async () => {
+    const po = await getDoc<{
       code: string;
       supplierId: string;
       supplierName: string;
@@ -599,18 +830,18 @@ app.post('/api/procurements/:id/pay', requireAuth, (req: AuthedRequest, res) => 
     const newPaid = Math.min(po.totalCost, po.paidAmount + amount);
     const actualPay = newPaid - po.paidAmount;
     const paymentStatus = newPaid >= po.totalCost ? 'paid' : 'partial';
-    const updated = putDoc('procurements', poId, { ...po, paidAmount: newPaid, paymentStatus });
+    const updated = await putDoc('procurements', poId, { ...po, paidAmount: newPaid, paymentStatus });
 
-    const supplier = getDoc<{ payableBalance: number }>('suppliers', po.supplierId);
+    const supplier = await getDoc<{ payableBalance: number }>('suppliers', po.supplierId);
     if (supplier) {
-      putDoc('suppliers', supplier.id, {
+      await putDoc('suppliers', supplier.id, {
         ...supplier,
         payableBalance: Math.max(0, supplier.payableBalance - actualPay),
       });
     }
-    adjustAccountBalance('2010', -actualPay, true);
-    adjustAccountBalance('1020', -actualPay);
-    putDoc('expenses', genId('jrn'), {
+    await adjustAccountBalance('2010', -actualPay, true);
+    await adjustAccountBalance('1020', -actualPay);
+    await putDoc('expenses', genId('jrn'), {
       ownerId: 'local',
       entryType: 'debt_payment',
       referenceCode: po.code,
@@ -622,7 +853,7 @@ app.post('/api/procurements/:id/pay', requireAuth, (req: AuthedRequest, res) => 
       paymentMethod: 'Transfer Bank',
       recordedBy: req.user!.name,
     });
-    logAudit(req.user!, 'BAYAR_PO', 'Pembelian', po.code, `Pembayaran Rp${actualPay.toLocaleString('id-ID')}`);
+    await logAudit(req.user!, 'BAYAR_PO', 'Pembelian', po.code, `Pembayaran Rp${actualPay.toLocaleString('id-ID')}`);
     return updated;
   });
 
@@ -631,25 +862,25 @@ app.post('/api/procurements/:id/pay', requireAuth, (req: AuthedRequest, res) => 
     return;
   }
   res.json(result);
-});
+}));
 
-app.post('/api/procurements/:id/cancel', requireAuth, (req: AuthedRequest, res) => {
+app.post('/api/procurements/:id/cancel', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
   const poId = String(req.params.id);
-  const po = getDoc<{ code: string; status: string }>('procurements', poId);
+  const po = await getDoc<{ code: string; status: string }>('procurements', poId);
   if (!po || po.status === 'received') {
     res.status(400).json({ error: 'PO tidak dapat dibatalkan.' });
     return;
   }
-  const updated = putDoc('procurements', poId, { ...po, status: 'cancelled' });
-  logAudit(req.user!, 'BATAL_PO', 'Pembelian', po.code, 'PO dibatalkan');
+  const updated = await putDoc('procurements', poId, { ...po, status: 'cancelled' });
+  await logAudit(req.user!, 'BATAL_PO', 'Pembelian', po.code, 'PO dibatalkan');
   res.json(updated);
-});
+}));
 
 // --- Customers ---
-app.post('/api/customers', requireAuth, (req: AuthedRequest, res) => {
+app.post('/api/customers', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
   const b = req.body || {};
   const id = b.id || genId('cus');
-  const existing = b.id ? getDoc<Record<string, unknown>>('customers', String(b.id)) : null;
+  const existing = b.id ? await getDoc<Record<string, unknown>>('customers', String(b.id)) : null;
 
   const parseCoord = (val: unknown, min: number, max: number): number | null => {
     if (val === null || val === undefined || val === '') return null;
@@ -698,7 +929,7 @@ app.post('/api/customers', requireAuth, (req: AuthedRequest, res) => {
     ? req.user!.name
     : String(existing?.locationUpdatedBy || '');
 
-  const saved = putDoc('customers', id, {
+  const saved = await putDoc('customers', id, {
     ownerId: 'local',
     name: clampStr(b.name ?? existing?.name, 120),
     group: ['umum', 'warkop', 'reseller', 'kafe'].includes(b.group)
@@ -720,7 +951,7 @@ app.post('/api/customers', requireAuth, (req: AuthedRequest, res) => {
   });
 
   if (locationChanged) {
-    logAudit(
+    await logAudit(
       req.user!,
       existing ? 'UPDATE_LOKASI_TOKO' : 'TAMBAH_PELANGGAN',
       'Pelanggan',
@@ -729,28 +960,28 @@ app.post('/api/customers', requireAuth, (req: AuthedRequest, res) => {
     );
   }
   res.json(saved);
-});
+}));
 
-app.delete('/api/customers/:id', requireAuth, (req, res) => {
-  deleteDoc('customers', String(req.params.id));
+app.delete('/api/customers/:id', requireAuth, asyncHandler(async (req, res) => {
+  await deleteDoc('customers', String(req.params.id));
   res.json({ ok: true });
-});
+}));
 
-app.post('/api/customers/:id/wallet', requireAuth, (req: AuthedRequest, res) => {
+app.post('/api/customers/:id/wallet', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
   const customerId = String(req.params.id);
   const deltaWallet = Math.round(Number(req.body?.deltaWallet) || 0);
   const deltaPoints = Math.round(Number(req.body?.deltaPoints) || 0);
   const note = clampStr(req.body?.note, 200);
 
-  const updated = withTransaction(() => {
-    const cust = getDoc<{ name: string; walletBalance: number; points: number }>('customers', customerId);
+  const updated = await withTransaction(async () => {
+    const cust = await getDoc<{ name: string; walletBalance: number; points: number }>('customers', customerId);
     if (!cust) return null;
-    const saved = putDoc('customers', customerId, {
+    const saved = await putDoc('customers', customerId, {
       ...cust,
       walletBalance: Math.max(0, cust.walletBalance + deltaWallet),
       points: Math.max(0, cust.points + deltaPoints),
     });
-    logAudit(
+    await logAudit(
       req.user!,
       'UBAH_WALLET_POIN',
       'Pelanggan',
@@ -765,13 +996,13 @@ app.post('/api/customers/:id/wallet', requireAuth, (req: AuthedRequest, res) => 
     return;
   }
   res.json(updated);
-});
+}));
 
 // --- Coupons ---
-app.post('/api/coupons', requireAuth, (req, res) => {
+app.post('/api/coupons', requireAuth, asyncHandler(async (req, res) => {
   const b = req.body || {};
   const id = b.id || genId('cpn');
-  const saved = putDoc('coupons', id, {
+  const saved = await putDoc('coupons', id, {
     ownerId: 'local',
     code: clampStr(String(b.code || '').toUpperCase(), 32),
     name: clampStr(b.name, 100),
@@ -784,15 +1015,15 @@ app.post('/api/coupons', requireAuth, (req, res) => {
     active: b.active !== false,
   });
   res.json(saved);
-});
+}));
 
-app.delete('/api/coupons/:id', requireAuth, (req, res) => {
-  deleteDoc('coupons', String(req.params.id));
+app.delete('/api/coupons/:id', requireAuth, asyncHandler(async (req, res) => {
+  await deleteDoc('coupons', String(req.params.id));
   res.json({ ok: true });
-});
+}));
 
 // --- Orders Checkout (Atomic Transaction + Bug Fixes) ---
-app.post('/api/orders/checkout', requireAuth, (req: AuthedRequest, res) => {
+app.post('/api/orders/checkout', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
   const input = req.body || {};
   const rawItems = Array.isArray(input.items) ? input.items : [];
   if (rawItems.length === 0) {
@@ -800,40 +1031,42 @@ app.post('/api/orders/checkout', requireAuth, (req: AuthedRequest, res) => {
     return;
   }
 
-  const createdOrder = withTransaction(() => {
+  const createdOrder = await withTransaction(async () => {
     const resumeOrderId = input.resumeOrderId ? String(input.resumeOrderId) : null;
-    const existingHeld = resumeOrderId ? getDoc<{ code: string; status: string }>('orders', resumeOrderId) : null;
+    const existingHeld = resumeOrderId ? await getDoc<{ code: string; status: string }>('orders', resumeOrderId) : null;
     const orderId = existingHeld ? existingHeld.id : genId('ord');
     const code = existingHeld ? existingHeld.code : genInvoiceCode('INV-PRG');
     const holdOnly = Boolean(input.holdOnly);
 
-    const orderItems = rawItems.slice(0, 50).map((ci: {
-      product: { id: string; sku: string; name: string; unitSymbol: string; purchasePrice: number; taxRate: number };
-      quantity: number;
-      unitPrice: number;
-      discount: number;
-    }) => {
-      const freshProd = getDoc<{ sku: string; name: string; unitSymbol: string; purchasePrice: number; taxRate: number }>(
-        'products',
-        ci.product.id
-      );
-      const purchasePrice = freshProd ? freshProd.purchasePrice : Number(ci.product.purchasePrice) || 0;
-      const qty = Math.max(1, Number(ci.quantity) || 1);
-      const unitPrice = Math.max(0, Math.round(Number(ci.unitPrice) || 0));
-      const discount = Math.max(0, Math.round(Number(ci.discount) || 0));
-      return {
-        productId: ci.product.id,
-        sku: freshProd?.sku || ci.product.sku,
-        name: freshProd?.name || ci.product.name,
-        unitSymbol: freshProd?.unitSymbol || ci.product.unitSymbol,
-        quantity: qty,
-        unitPrice,
-        purchasePrice,
-        discount,
-        taxRate: freshProd?.taxRate ?? ci.product.taxRate ?? 0,
-        subtotal: Math.max(0, unitPrice * qty - discount),
-      };
-    });
+    const orderItems = await Promise.all(
+      rawItems.slice(0, 50).map(async (ci: {
+        product: { id: string; sku: string; name: string; unitSymbol: string; purchasePrice: number; taxRate: number };
+        quantity: number;
+        unitPrice: number;
+        discount: number;
+      }) => {
+        const freshProd = await getDoc<{ sku: string; name: string; unitSymbol: string; purchasePrice: number; taxRate: number }>(
+          'products',
+          ci.product.id
+        );
+        const purchasePrice = freshProd ? freshProd.purchasePrice : Number(ci.product.purchasePrice) || 0;
+        const qty = Math.max(1, Number(ci.quantity) || 1);
+        const unitPrice = Math.max(0, Math.round(Number(ci.unitPrice) || 0));
+        const discount = Math.max(0, Math.round(Number(ci.discount) || 0));
+        return {
+          productId: ci.product.id,
+          sku: freshProd?.sku || ci.product.sku,
+          name: freshProd?.name || ci.product.name,
+          unitSymbol: freshProd?.unitSymbol || ci.product.unitSymbol,
+          quantity: qty,
+          unitPrice,
+          purchasePrice,
+          discount,
+          taxRate: freshProd?.taxRate ?? ci.product.taxRate ?? 0,
+          subtotal: Math.max(0, unitPrice * qty - discount),
+        };
+      })
+    );
 
     const cogsTotal = orderItems.reduce((s: number, it: { purchasePrice: number; quantity: number }) => s + it.purchasePrice * it.quantity, 0);
     const now = nowIso();
@@ -863,10 +1096,10 @@ app.post('/api/orders/checkout', requireAuth, (req: AuthedRequest, res) => {
     const paymentStatus = holdOnly ? 'unpaid' : dueAmount <= 0 ? 'paid' : effectivePaid > 0 ? 'partial' : 'unpaid';
     const status = holdOnly ? 'hold' : 'completed';
 
-    const openReg = findOpenRegister();
+    const openReg = await findOpenRegister();
     const customerId = input.customer?.id ? String(input.customer.id) : '';
     const freshCustomer = customerId
-      ? getDoc<{ name: string; address: string; points: number; walletBalance: number; totalSpent: number; debtBalance: number }>(
+      ? await getDoc<{ name: string; address: string; points: number; walletBalance: number; totalSpent: number; debtBalance: number }>(
           'customers',
           customerId
         )
@@ -906,16 +1139,16 @@ app.post('/api/orders/checkout', requireAuth, (req: AuthedRequest, res) => {
     };
 
     // Always write full updated payload (fixes held-order resume losing edited items/totals!)
-    const savedOrder = putDoc('orders', orderId, orderPayload);
+    const savedOrder = await putDoc('orders', orderId, orderPayload);
 
     if (!holdOnly) {
       // 1. Atomic stock deduction & movements
       for (const item of orderItems) {
-        const prod = getDoc<{ name: string; stock: number; purchasePrice: number }>('products', item.productId);
+        const prod = await getDoc<{ name: string; stock: number; purchasePrice: number }>('products', item.productId);
         if (prod) {
           const nextStock = Math.max(0, prod.stock - item.quantity);
-          putDoc('products', prod.id, { ...prod, stock: nextStock });
-          putDoc('stockMovements', genId('smv'), {
+          await putDoc('products', prod.id, { ...prod, stock: nextStock });
+          await putDoc('stockMovements', genId('smv'), {
             ownerId: 'local',
             productId: prod.id,
             productName: clampStr(prod.name, 120),
@@ -933,9 +1166,9 @@ app.post('/api/orders/checkout', requireAuth, (req: AuthedRequest, res) => {
 
       // 2. Coupon usage
       if (input.coupon?.id) {
-        const freshCpn = getDoc<{ usageCount: number }>('coupons', String(input.coupon.id));
+        const freshCpn = await getDoc<{ usageCount: number }>('coupons', String(input.coupon.id));
         if (freshCpn) {
-          putDoc('coupons', freshCpn.id, { ...freshCpn, usageCount: freshCpn.usageCount + 1 });
+          await putDoc('coupons', freshCpn.id, { ...freshCpn, usageCount: freshCpn.usageCount + 1 });
         }
       }
 
@@ -945,10 +1178,10 @@ app.post('/api/orders/checkout', requireAuth, (req: AuthedRequest, res) => {
         .reduce((s: number, p: { amount: number }) => s + p.amount, 0);
 
       if (freshCustomer) {
-        const settings = getDoc<{ pointsPerRupiah?: number }>('settings', 'main');
+        const settings = await getDoc<{ pointsPerRupiah?: number }>('settings', 'main');
         const pointsDivisor = Math.max(1000, Number(settings?.pointsPerRupiah) || 10000);
         const earnedPoints = Math.floor(grandTotal / pointsDivisor);
-        putDoc('customers', freshCustomer.id, {
+        await putDoc('customers', freshCustomer.id, {
           ...freshCustomer,
           points: freshCustomer.points + earnedPoints,
           walletBalance: Math.max(0, freshCustomer.walletBalance - walletUsed),
@@ -993,7 +1226,7 @@ app.post('/api/orders/checkout', requireAuth, (req: AuthedRequest, res) => {
             : []),
         ].slice(-100);
 
-        putDoc('registers', reg.id, {
+        await putDoc('registers', reg.id, {
           ...reg,
           cashSales: nextCashSales,
           nonCashSales: nextNonCashSales,
@@ -1004,7 +1237,7 @@ app.post('/api/orders/checkout', requireAuth, (req: AuthedRequest, res) => {
 
       // 5. Accounting Journal & COA (FIX: Revenue excludes tax; Deposit Wallet does not inflate Bank)
       const netRevenue = Math.max(0, grandTotal - taxAmount);
-      putDoc('expenses', genId('jrn'), {
+      await putDoc('expenses', genId('jrn'), {
         ownerId: 'local',
         entryType: 'sales_revenue',
         referenceCode: code,
@@ -1022,16 +1255,16 @@ app.post('/api/orders/checkout', requireAuth, (req: AuthedRequest, res) => {
         recordedBy: req.user!.name,
       });
 
-      if (cashReceived > 0) adjustAccountBalance('1010', cashReceived);
-      if (nonCashReceived > 0) adjustAccountBalance('1020', nonCashReceived);
-      if (dueAmount > 0) adjustAccountBalance('1100', dueAmount);
-      if (cogsTotal > 0) adjustAccountBalance('1200', -cogsTotal, true);
-      if (netRevenue > 0) adjustAccountBalance('4010', netRevenue);
-      if (cogsTotal > 0) adjustAccountBalance('5010', cogsTotal);
-      if (taxAmount > 0) adjustAccountBalance('2100', taxAmount);
+      if (cashReceived > 0) await adjustAccountBalance('1010', cashReceived);
+      if (nonCashReceived > 0) await adjustAccountBalance('1020', nonCashReceived);
+      if (dueAmount > 0) await adjustAccountBalance('1100', dueAmount);
+      if (cogsTotal > 0) await adjustAccountBalance('1200', -cogsTotal, true);
+      if (netRevenue > 0) await adjustAccountBalance('4010', netRevenue);
+      if (cogsTotal > 0) await adjustAccountBalance('5010', cogsTotal);
+      if (taxAmount > 0) await adjustAccountBalance('2100', taxAmount);
     }
 
-    logAudit(
+    await logAudit(
       req.user!,
       holdOnly ? 'HOLD_ORDER' : 'CHECKOUT_POS',
       'Kasir POS',
@@ -1043,9 +1276,9 @@ app.post('/api/orders/checkout', requireAuth, (req: AuthedRequest, res) => {
   });
 
   res.json(createdOrder);
-});
+}));
 
-app.post('/api/orders/:id/payment', requireAuth, (req: AuthedRequest, res) => {
+app.post('/api/orders/:id/payment', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
   const orderId = String(req.params.id);
   const method = String(req.body?.method || 'Tunai');
   const amount = Math.max(0, Math.round(Number(req.body?.amount) || 0));
@@ -1055,8 +1288,8 @@ app.post('/api/orders/:id/payment', requireAuth, (req: AuthedRequest, res) => {
     return;
   }
 
-  const updated = withTransaction(() => {
-    const order = getDoc<{
+  const updated = await withTransaction(async () => {
+    const order = await getDoc<{
       code: string;
       customerId: string;
       customerName: string;
@@ -1074,7 +1307,7 @@ app.post('/api/orders/:id/payment', requireAuth, (req: AuthedRequest, res) => {
     const now = nowIso();
     const nextPayments = [...(order.payments || []), { method, amount: pay, note, paidAt: now }];
 
-    const saved = putDoc('orders', orderId, {
+    const saved = await putDoc('orders', orderId, {
       ...order,
       paidAmount: newPaid,
       dueAmount: newDue,
@@ -1083,13 +1316,13 @@ app.post('/api/orders/:id/payment', requireAuth, (req: AuthedRequest, res) => {
     });
 
     if (order.customerId) {
-      const cust = getDoc<{ debtBalance: number }>('customers', order.customerId);
+      const cust = await getDoc<{ debtBalance: number }>('customers', order.customerId);
       if (cust) {
-        putDoc('customers', cust.id, { ...cust, debtBalance: Math.max(0, cust.debtBalance - pay) });
+        await putDoc('customers', cust.id, { ...cust, debtBalance: Math.max(0, cust.debtBalance - pay) });
       }
     }
 
-    const openReg = findOpenRegister();
+    const openReg = await findOpenRegister();
     if (openReg && method === 'Tunai') {
       const reg = openReg as Record<string, unknown> & {
         id: string;
@@ -1100,7 +1333,7 @@ app.post('/api/orders/:id/payment', requireAuth, (req: AuthedRequest, res) => {
         movements: unknown[];
       };
       const nextCash = (Number(reg.cashSales) || 0) + pay;
-      putDoc('registers', reg.id, {
+      await putDoc('registers', reg.id, {
         ...reg,
         cashSales: nextCash,
         expectedBalance: (Number(reg.openingBalance) || 0) + nextCash + (Number(reg.cashIn) || 0) - (Number(reg.cashOut) || 0),
@@ -1111,7 +1344,7 @@ app.post('/api/orders/:id/payment', requireAuth, (req: AuthedRequest, res) => {
       });
     }
 
-    putDoc('expenses', genId('jrn'), {
+    await putDoc('expenses', genId('jrn'), {
       ownerId: 'local',
       entryType: 'debt_payment',
       referenceCode: order.code,
@@ -1124,10 +1357,10 @@ app.post('/api/orders/:id/payment', requireAuth, (req: AuthedRequest, res) => {
       recordedBy: req.user!.name,
     });
 
-    adjustAccountBalance('1100', -pay, true);
-    adjustAccountBalance(method === 'Tunai' ? '1010' : '1020', pay);
+    await adjustAccountBalance('1100', -pay, true);
+    await adjustAccountBalance(method === 'Tunai' ? '1010' : '1020', pay);
 
-    logAudit(req.user!, 'PELUNASAN_PIUTANG', 'Pesanan', order.code, `Terima Rp${pay.toLocaleString('id-ID')} (${method})`);
+    await logAudit(req.user!, 'PELUNASAN_PIUTANG', 'Pesanan', order.code, `Terima Rp${pay.toLocaleString('id-ID')} (${method})`);
     return saved;
   });
 
@@ -1136,9 +1369,9 @@ app.post('/api/orders/:id/payment', requireAuth, (req: AuthedRequest, res) => {
     return;
   }
   res.json(updated);
-});
+}));
 
-app.post('/api/orders/:id/refund', requireAuth, (req: AuthedRequest, res) => {
+app.post('/api/orders/:id/refund', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
   const orderId = String(req.params.id);
   const refundAmount = Math.max(0, Math.round(Number(req.body?.refundAmount) || 0));
   const restock = Boolean(req.body?.restock);
@@ -1148,8 +1381,8 @@ app.post('/api/orders/:id/refund', requireAuth, (req: AuthedRequest, res) => {
     return;
   }
 
-  const updated = withTransaction(() => {
-    const order = getDoc<{
+  const updated = await withTransaction(async () => {
+    const order = await getDoc<{
       code: string;
       status: string;
       customerId: string;
@@ -1176,7 +1409,7 @@ app.post('/api/orders/:id/refund', requireAuth, (req: AuthedRequest, res) => {
     const nextDue = Math.max(0, order.dueAmount - debtReduced);
     const nextPaymentStatus = nextDue <= 0 ? (order.paidAmount > 0 ? 'paid' : 'unpaid') : 'partial';
 
-    const saved = putDoc('orders', orderId, {
+    const saved = await putDoc('orders', orderId, {
       ...order,
       status: isFull ? 'refunded' : 'partial_refund',
       refundedAmount: totalRefund,
@@ -1187,9 +1420,9 @@ app.post('/api/orders/:id/refund', requireAuth, (req: AuthedRequest, res) => {
 
     // Reverse customer debt & totalSpent
     if (order.customerId) {
-      const cust = getDoc<{ debtBalance: number; totalSpent: number }>('customers', order.customerId);
+      const cust = await getDoc<{ debtBalance: number; totalSpent: number }>('customers', order.customerId);
       if (cust) {
-        putDoc('customers', cust.id, {
+        await putDoc('customers', cust.id, {
           ...cust,
           debtBalance: Math.max(0, cust.debtBalance - debtReduced),
           totalSpent: Math.max(0, cust.totalSpent - actualRefund),
@@ -1200,11 +1433,11 @@ app.post('/api/orders/:id/refund', requireAuth, (req: AuthedRequest, res) => {
     // Restock items if requested on full refund
     if (restock && isFull) {
       for (const item of order.items) {
-        const prod = getDoc<{ name: string; stock: number; purchasePrice: number }>('products', item.productId);
+        const prod = await getDoc<{ name: string; stock: number; purchasePrice: number }>('products', item.productId);
         if (prod) {
           const nextStock = prod.stock + item.quantity;
-          putDoc('products', prod.id, { ...prod, stock: nextStock });
-          putDoc('stockMovements', genId('smv'), {
+          await putDoc('products', prod.id, { ...prod, stock: nextStock });
+          await putDoc('stockMovements', genId('smv'), {
             ownerId: 'local',
             productId: prod.id,
             productName: clampStr(prod.name, 120),
@@ -1220,17 +1453,17 @@ app.post('/api/orders/:id/refund', requireAuth, (req: AuthedRequest, res) => {
         }
       }
       if (order.cogsTotal > 0) {
-        adjustAccountBalance('1200', order.cogsTotal);
-        adjustAccountBalance('5010', -order.cogsTotal, true);
+        await adjustAccountBalance('1200', order.cogsTotal);
+        await adjustAccountBalance('5010', -order.cogsTotal, true);
       }
     }
 
     // Reverse COA & open register
-    adjustAccountBalance('4010', -actualRefund, true);
-    if (debtReduced > 0) adjustAccountBalance('1100', -debtReduced, true);
+    await adjustAccountBalance('4010', -actualRefund, true);
+    if (debtReduced > 0) await adjustAccountBalance('1100', -debtReduced, true);
     if (cashReturned > 0) {
-      adjustAccountBalance('1010', -cashReturned);
-      const openReg = findOpenRegister();
+      await adjustAccountBalance('1010', -cashReturned);
+      const openReg = await findOpenRegister();
       if (openReg) {
         const reg = openReg as Record<string, unknown> & {
           id: string;
@@ -1241,7 +1474,7 @@ app.post('/api/orders/:id/refund', requireAuth, (req: AuthedRequest, res) => {
           movements: unknown[];
         };
         const nextCashOut = (Number(reg.cashOut) || 0) + cashReturned;
-        putDoc('registers', reg.id, {
+        await putDoc('registers', reg.id, {
           ...reg,
           cashOut: nextCashOut,
           expectedBalance: (Number(reg.openingBalance) || 0) + (Number(reg.cashSales) || 0) + (Number(reg.cashIn) || 0) - nextCashOut,
@@ -1253,7 +1486,7 @@ app.post('/api/orders/:id/refund', requireAuth, (req: AuthedRequest, res) => {
       }
     }
 
-    putDoc('expenses', genId('jrn'), {
+    await putDoc('expenses', genId('jrn'), {
       ownerId: 'local',
       entryType: 'cash_adjustment',
       referenceCode: order.code,
@@ -1266,7 +1499,7 @@ app.post('/api/orders/:id/refund', requireAuth, (req: AuthedRequest, res) => {
       recordedBy: req.user!.name,
     });
 
-    logAudit(
+    await logAudit(
       req.user!,
       'REFUND_ORDER',
       'Pesanan',
@@ -1281,23 +1514,23 @@ app.post('/api/orders/:id/refund', requireAuth, (req: AuthedRequest, res) => {
     return;
   }
   res.json(updated);
-});
+}));
 
-app.delete('/api/orders/:id', requireAuth, (req, res) => {
-  const order = getDoc<{ status: string }>('orders', String(req.params.id));
+app.delete('/api/orders/:id', requireAuth, asyncHandler(async (req, res) => {
+  const order = await getDoc<{ status: string }>('orders', String(req.params.id));
   if (!order || order.status !== 'hold') {
     res.status(400).json({ error: 'Hanya pesanan berstatus Hold yang dapat dihapus.' });
     return;
   }
-  deleteDoc('orders', String(req.params.id));
+  await deleteDoc('orders', String(req.params.id));
   res.json({ ok: true });
-});
+}));
 
 // --- Cash Registers ---
-app.post('/api/registers/open', requireAuth, (req: AuthedRequest, res) => {
+app.post('/api/registers/open', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
   const b = req.body || {};
   const openingBalance = Math.max(0, Math.round(Number(b.openingBalance) || 0));
-  const saved = putDoc('registers', genId('reg'), {
+  const saved = await putDoc('registers', genId('reg'), {
     ownerId: 'local',
     name: clampStr(b.name || 'Shift Kasir', 80),
     branch: clampStr(b.branch || req.user!.branch || 'Prigen (Pusat)', 60),
@@ -1314,11 +1547,11 @@ app.post('/api/registers/open', requireAuth, (req: AuthedRequest, res) => {
     note: clampStr(b.note, 240),
     movements: [],
   });
-  logAudit(req.user!, 'BUKA_SHIFT_KASIR', 'Cash Register', String(saved.name), `Modal awal Rp${openingBalance.toLocaleString('id-ID')}`);
+  await logAudit(req.user!, 'BUKA_SHIFT_KASIR', 'Cash Register', String(saved.name), `Modal awal Rp${openingBalance.toLocaleString('id-ID')}`);
   res.json(saved);
-});
+}));
 
-app.post('/api/registers/:id/movement', requireAuth, (req: AuthedRequest, res) => {
+app.post('/api/registers/:id/movement', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
   const regId = String(req.params.id);
   const type = req.body?.type === 'cash_out' ? 'cash_out' : 'cash_in';
   const amount = Math.max(0, Math.round(Number(req.body?.amount) || 0));
@@ -1328,8 +1561,8 @@ app.post('/api/registers/:id/movement', requireAuth, (req: AuthedRequest, res) =
     return;
   }
 
-  const updated = withTransaction(() => {
-    const reg = getDoc<{
+  const updated = await withTransaction(async () => {
+    const reg = await getDoc<{
       name: string;
       status: string;
       openingBalance: number;
@@ -1343,7 +1576,7 @@ app.post('/api/registers/:id/movement', requireAuth, (req: AuthedRequest, res) =
     const nextCashIn = reg.cashIn + (type === 'cash_in' ? amount : 0);
     const nextCashOut = reg.cashOut + (type === 'cash_out' ? amount : 0);
     const nextExpected = reg.openingBalance + reg.cashSales + nextCashIn - nextCashOut;
-    const saved = putDoc('registers', regId, {
+    const saved = await putDoc('registers', regId, {
       ...reg,
       cashIn: nextCashIn,
       cashOut: nextCashOut,
@@ -1353,7 +1586,7 @@ app.post('/api/registers/:id/movement', requireAuth, (req: AuthedRequest, res) =
         { id: genId('rm'), type, amount, note, timestamp: nowIso() },
       ].slice(-100),
     });
-    logAudit(req.user!, type === 'cash_in' ? 'CASH_IN' : 'CASH_OUT', 'Cash Register', reg.name, `Rp${amount.toLocaleString('id-ID')} — ${note}`);
+    await logAudit(req.user!, type === 'cash_in' ? 'CASH_IN' : 'CASH_OUT', 'Cash Register', reg.name, `Rp${amount.toLocaleString('id-ID')} — ${note}`);
     return saved;
   });
 
@@ -1362,15 +1595,15 @@ app.post('/api/registers/:id/movement', requireAuth, (req: AuthedRequest, res) =
     return;
   }
   res.json(updated);
-});
+}));
 
-app.post('/api/registers/:id/close', requireAuth, (req: AuthedRequest, res) => {
+app.post('/api/registers/:id/close', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
   const regId = String(req.params.id);
   const closingBalance = Math.max(0, Math.round(Number(req.body?.closingBalance) || 0));
   const note = clampStr(req.body?.note, 240);
 
-  const updated = withTransaction(() => {
-    const reg = getDoc<{
+  const updated = await withTransaction(async () => {
+    const reg = await getDoc<{
       name: string;
       status: string;
       openingBalance: number;
@@ -1383,7 +1616,7 @@ app.post('/api/registers/:id/close', requireAuth, (req: AuthedRequest, res) => {
 
     const expected = reg.openingBalance + reg.cashSales + reg.cashIn - reg.cashOut;
     const discrepancy = closingBalance - expected;
-    const saved = putDoc('registers', regId, {
+    const saved = await putDoc('registers', regId, {
       ...reg,
       status: 'closed',
       expectedBalance: expected,
@@ -1391,7 +1624,7 @@ app.post('/api/registers/:id/close', requireAuth, (req: AuthedRequest, res) => {
       discrepancy,
       note: note || reg.note,
     });
-    logAudit(
+    await logAudit(
       req.user!,
       'TUTUP_SHIFT_KASIR',
       'Cash Register',
@@ -1406,13 +1639,13 @@ app.post('/api/registers/:id/close', requireAuth, (req: AuthedRequest, res) => {
     return;
   }
   res.json(updated);
-});
+}));
 
 // --- Taxes & Accounts & Expenses ---
-app.post('/api/taxes', requireAuth, requireAdmin, (req, res) => {
+app.post('/api/taxes', requireAuth, requireAdmin, asyncHandler(async (req, res) => {
   const b = req.body || {};
   const id = b.id || genId('tax');
-  const saved = putDoc('taxes', id, {
+  const saved = await putDoc('taxes', id, {
     ownerId: 'local',
     name: clampStr(b.name, 80),
     rate: Math.min(100, Math.max(0, Number(b.rate) || 0)),
@@ -1420,17 +1653,17 @@ app.post('/api/taxes', requireAuth, requireAdmin, (req, res) => {
     active: b.active !== false,
   });
   res.json(saved);
-});
+}));
 
-app.delete('/api/taxes/:id', requireAuth, requireAdmin, (req, res) => {
-  deleteDoc('taxes', String(req.params.id));
+app.delete('/api/taxes/:id', requireAuth, requireAdmin, asyncHandler(async (req, res) => {
+  await deleteDoc('taxes', String(req.params.id));
   res.json({ ok: true });
-});
+}));
 
-app.post('/api/accounts', requireAuth, requireAdmin, (req, res) => {
+app.post('/api/accounts', requireAuth, requireAdmin, asyncHandler(async (req, res) => {
   const b = req.body || {};
   const id = b.id || genId('acc');
-  const saved = putDoc('accounts', id, {
+  const saved = await putDoc('accounts', id, {
     ownerId: 'local',
     code: clampStr(b.code, 20),
     name: clampStr(b.name, 100),
@@ -1438,14 +1671,14 @@ app.post('/api/accounts', requireAuth, requireAdmin, (req, res) => {
     balance: Math.round(Number(b.balance) || 0),
   });
   res.json(saved);
-});
+}));
 
-app.delete('/api/accounts/:id', requireAuth, requireAdmin, (req, res) => {
-  deleteDoc('accounts', String(req.params.id));
+app.delete('/api/accounts/:id', requireAuth, requireAdmin, asyncHandler(async (req, res) => {
+  await deleteDoc('accounts', String(req.params.id));
   res.json({ ok: true });
-});
+}));
 
-app.post('/api/expenses', requireAuth, (req: AuthedRequest, res) => {
+app.post('/api/expenses', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
   const b = req.body || {};
   const amount = Math.max(0, Math.round(Number(b.amount) || 0));
   if (amount <= 0) {
@@ -1453,13 +1686,13 @@ app.post('/api/expenses', requireAuth, (req: AuthedRequest, res) => {
     return;
   }
 
-  const saved = withTransaction(() => {
+  const saved = await withTransaction(async () => {
     const id = genId('exp');
     const refCode = genInvoiceCode('EXP');
     const debitAccount = clampStr(b.debitAccount, 80);
     const creditAccount = clampStr(b.creditAccount, 80);
 
-    const entry = putDoc('expenses', id, {
+    const entry = await putDoc('expenses', id, {
       ownerId: 'local',
       entryType: 'expense',
       referenceCode: refCode,
@@ -1472,135 +1705,160 @@ app.post('/api/expenses', requireAuth, (req: AuthedRequest, res) => {
       recordedBy: req.user!.name,
     });
 
-    const accounts = listDocs<{ code: string; balance: number }>('accounts', 200);
+    const accounts = await listDocs<{ code: string; balance: number }>('accounts', 200);
     const debitAcc = accounts.find((a) => debitAccount.startsWith(a.code));
-    if (debitAcc) putDoc('accounts', debitAcc.id, { ...debitAcc, balance: debitAcc.balance + amount });
+    if (debitAcc) await putDoc('accounts', debitAcc.id, { ...debitAcc, balance: debitAcc.balance + amount });
     const creditAcc = accounts.find((a) => creditAccount.startsWith(a.code));
-    if (creditAcc) putDoc('accounts', creditAcc.id, { ...creditAcc, balance: creditAcc.balance - amount });
+    if (creditAcc) await putDoc('accounts', creditAcc.id, { ...creditAcc, balance: creditAcc.balance - amount });
 
-    logAudit(req.user!, 'CATAT_EXPENSE', 'Akuntansi', refCode, `${entry.category} senilai Rp${amount.toLocaleString('id-ID')}`);
+    await logAudit(req.user!, 'CATAT_EXPENSE', 'Akuntansi', refCode, `${entry.category} senilai Rp${amount.toLocaleString('id-ID')}`);
     return entry;
   });
 
   res.json(saved);
-});
+}));
 
 // --- Staff Management (Username + Password) ---
-app.post('/api/staff', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
-  const b = req.body || {};
-  const id = b.id ? String(b.id) : genId('usr');
-  const name = clampStr(b.name, 100);
-  const rawUsername = clampStr(b.username || b.email, 60).toLowerCase();
-  const password = String(b.password ?? '');
-  const role: PublicUser['role'] = ['admin', 'manager', 'cashier', 'warehouse', 'sales'].includes(b.role)
-    ? b.role
-    : 'cashier';
-  const branch = clampStr(b.branch || 'Prigen (Pusat)', 60);
-  const active = b.active !== false;
-  const permissions = Array.isArray(b.permissions) && b.permissions.length > 0 ? b.permissions.slice(0, 15) : ROLE_DEFAULT_PERMISSIONS[role];
+app.post(
+  '/api/staff',
+  requireAuth,
+  requireAdmin,
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const b = req.body || {};
+    const id = b.id ? String(b.id) : genId('usr');
+    const name = clampStr(b.name, 100);
+    const rawUsername = clampStr(b.username || b.email, 60).toLowerCase();
+    const password = String(b.password ?? '');
+    const role: PublicUser['role'] = ['admin', 'manager', 'cashier', 'warehouse', 'sales'].includes(b.role)
+      ? b.role
+      : 'cashier';
+    const branch = clampStr(b.branch || 'Prigen (Pusat)', 60);
+    const active = b.active !== false;
+    const permissions =
+      Array.isArray(b.permissions) && b.permissions.length > 0 ? b.permissions.slice(0, 15) : ROLE_DEFAULT_PERMISSIONS[role];
 
-  if (!name || !rawUsername) {
-    res.status(400).json({ error: 'Nama lengkap dan username wajib diisi.' });
-    return;
-  }
-  if (!/^[a-z0-9._-]{3,40}$/.test(rawUsername)) {
-    res.status(400).json({ error: 'Username harus 3-40 karakter (huruf kecil, angka, titik, garis bawah, atau strip).' });
-    return;
-  }
-
-  const now = nowIso();
-  const existing = db.prepare('SELECT * FROM users WHERE id = ?').get(id) as UserRow | undefined;
-
-  if (existing) {
-    // Prevent deactivating own account
-    if (existing.id === req.user!.id && !active) {
-      res.status(400).json({ error: 'Tidak dapat menonaktifkan akun yang sedang dipakai.' });
+    if (!name || !rawUsername) {
+      res.status(400).json({ error: 'Nama lengkap dan username wajib diisi.' });
       return;
     }
-    const conflict = db.prepare('SELECT id FROM users WHERE username = ? AND id != ?').get(rawUsername, id);
-    if (conflict) {
-      res.status(409).json({ error: `Username "${rawUsername}" sudah digunakan.` });
+    if (!/^[a-z0-9._-]{3,40}$/.test(rawUsername)) {
+      res.status(400).json({ error: 'Username harus 3-40 karakter (huruf kecil, angka, titik, garis bawah, atau strip).' });
       return;
     }
-    if (password && password.length < 4) {
-      res.status(400).json({ error: 'Password minimal 4 karakter.' });
+
+    const existing = await getUserById(id);
+
+    if (existing) {
+      if (existing.id === req.user!.id && !active) {
+        res.status(400).json({ error: 'Tidak dapat menonaktifkan akun yang sedang dipakai.' });
+        return;
+      }
+      const conflict = await getUserByUsername(rawUsername);
+      if (conflict && conflict.id !== id) {
+        res.status(409).json({ error: `Username "${rawUsername}" sudah digunakan.` });
+        return;
+      }
+      if (password && password.length < 6) {
+        res.status(400).json({ error: 'Password minimal 6 karakter.' });
+        return;
+      }
+      const nextHash = password ? hashPassword(password) : existing.password_hash;
+      const savedRow = await updateUser({
+        id,
+        username: rawUsername,
+        passwordHash: nextHash,
+        name,
+        role,
+        branch,
+        permissions,
+        active,
+      });
+
+      if (!active) {
+        await deleteUserSessions(id);
+      }
+      await logAudit(req.user!, 'UBAH_STAF', 'Pengguna', name, `Username: ${rawUsername}, Role: ${role}`);
+      res.json(toPublicUser(savedRow));
+    } else {
+      if (password.length < 6) {
+        res.status(400).json({ error: 'Password awal minimal 6 karakter.' });
+        return;
+      }
+      const conflict = await getUserByUsername(rawUsername);
+      if (conflict) {
+        res.status(409).json({ error: `Username "${rawUsername}" sudah digunakan.` });
+        return;
+      }
+      const savedRow = await createUser({
+        id,
+        username: rawUsername,
+        passwordHash: hashPassword(password),
+        name,
+        role,
+        branch,
+        permissions,
+        active,
+        isOwner: false,
+      });
+
+      await logAudit(req.user!, 'TAMBAH_STAF', 'Pengguna', name, `Username: ${rawUsername}, Role: ${role}`);
+      res.json(toPublicUser(savedRow));
+    }
+  })
+);
+
+app.delete(
+  '/api/staff/:id',
+  requireAuth,
+  requireAdmin,
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const targetId = String(req.params.id);
+    if (targetId === req.user!.id) {
+      res.status(400).json({ error: 'Tidak dapat menghapus akun sendiri.' });
       return;
     }
-    const nextHash = password ? hashPassword(password) : existing.password_hash;
-    db.prepare(
-      `UPDATE users SET username = ?, password_hash = ?, name = ?, role = ?, branch = ?, permissions = ?, active = ?, updated_at = ?
-       WHERE id = ?`
-    ).run(rawUsername, nextHash, name, role, branch, JSON.stringify(permissions), active ? 1 : 0, now, id);
-
-    if (!active) {
-      db.prepare('DELETE FROM sessions WHERE user_id = ?').run(id);
-    }
-    logAudit(req.user!, 'UBAH_STAF', 'Pengguna', name, `Username: ${rawUsername}, Role: ${role}`);
-  } else {
-    if (password.length < 4) {
-      res.status(400).json({ error: 'Password awal minimal 4 karakter.' });
+    const target = await getUserById(targetId);
+    if (!target) {
+      res.status(404).json({ error: 'Pengguna tidak ditemukan.' });
       return;
     }
-    const conflict = db.prepare('SELECT id FROM users WHERE username = ?').get(rawUsername);
-    if (conflict) {
-      res.status(409).json({ error: `Username "${rawUsername}" sudah digunakan.` });
+    if (Number(target.is_owner) === 1) {
+      res.status(400).json({ error: 'Akun pemilik utama tidak dapat dihapus.' });
       return;
     }
-    db.prepare(
-      `INSERT INTO users (id, username, password_hash, name, role, branch, permissions, active, is_owner, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`
-    ).run(id, rawUsername, hashPassword(password), name, role, branch, JSON.stringify(permissions), active ? 1 : 0, now, now);
-
-    logAudit(req.user!, 'TAMBAH_STAF', 'Pengguna', name, `Username: ${rawUsername}, Role: ${role}`);
-  }
-
-  const savedRow = db.prepare('SELECT * FROM users WHERE id = ?').get(id) as unknown as UserRow;
-  res.json(toPublicUser(savedRow));
-});
-
-app.delete('/api/staff/:id', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
-  const targetId = String(req.params.id);
-  if (targetId === req.user!.id) {
-    res.status(400).json({ error: 'Tidak dapat menghapus akun sendiri.' });
-    return;
-  }
-  const target = db.prepare('SELECT * FROM users WHERE id = ?').get(targetId) as UserRow | undefined;
-  if (!target) {
-    res.status(404).json({ error: 'Pengguna tidak ditemukan.' });
-    return;
-  }
-  if (target.is_owner === 1) {
-    res.status(400).json({ error: 'Akun pemilik utama tidak dapat dihapus.' });
-    return;
-  }
-  db.prepare('DELETE FROM users WHERE id = ?').run(targetId);
-  logAudit(req.user!, 'HAPUS_STAF', 'Pengguna', target.name, `Menghapus akun ${target.username}`);
-  res.json({ ok: true });
-});
+    await deleteUser(targetId);
+    await logAudit(req.user!, 'HAPUS_STAF', 'Pengguna', target.name, `Menghapus akun ${target.username}`);
+    res.json({ ok: true });
+  })
+);
 
 // --- Sales Visits ---
-app.post('/api/sales-visits', requireAuth, (req: AuthedRequest, res) => {
-  const b = req.body || {};
-  const saved = putDoc('salesVisits', genId('vis'), {
-    ownerId: 'local',
-    customerId: String(b.customerId || ''),
-    customerName: clampStr(b.customerName, 120),
-    district: clampStr(b.district || 'Pasuruan', 60),
-    salesName: req.user!.name,
-    visitStatus: ['visited', 'ordered', 'collected'].includes(b.visitStatus) ? b.visitStatus : 'visited',
-    orderCode: clampStr(b.orderCode || '', 64),
-    collectedAmount: Math.max(0, Math.round(Number(b.collectedAmount) || 0)),
-    note: clampStr(b.note || '', 240),
-  });
-  logAudit(
-    req.user!,
-    'KUNJUNGAN_SALES',
-    'Sales Canvas',
-    String(saved.customerName),
-    `Status: ${saved.visitStatus}${saved.orderCode ? ` (${saved.orderCode})` : ''}`
-  );
-  res.json(saved);
-});
+app.post(
+  '/api/sales-visits',
+  requireAuth,
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const b = req.body || {};
+    const saved = await putDoc('salesVisits', genId('vis'), {
+      ownerId: 'local',
+      customerId: String(b.customerId || ''),
+      customerName: clampStr(b.customerName, 120),
+      district: clampStr(b.district || 'Pasuruan', 60),
+      salesName: req.user!.name,
+      visitStatus: ['visited', 'ordered', 'collected'].includes(b.visitStatus) ? b.visitStatus : 'visited',
+      orderCode: clampStr(b.orderCode || '', 64),
+      collectedAmount: Math.max(0, Math.round(Number(b.collectedAmount) || 0)),
+      note: clampStr(b.note || '', 240),
+    });
+    await logAudit(
+      req.user!,
+      'KUNJUNGAN_SALES',
+      'Sales Canvas',
+      String(saved.customerName),
+      `Status: ${saved.visitStatus}${saved.orderCode ? ` (${saved.orderCode})` : ''}`
+    );
+    res.json(saved);
+  })
+);
 
 // --- Serve Built Frontend in Production ---
 const distDir = path.resolve(process.cwd(), 'dist');
@@ -1620,9 +1878,17 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
 
 if (!process.env.VERCEL) {
   const PORT = Number(process.env.API_PORT || process.env.PORT || 3001);
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`[ArjunoPOS] Server SQLite berjalan di http://0.0.0.0:${PORT} (DB: ${getDbPath()})`);
-  });
+  ensureDbReady()
+    .then(() => {
+      const info = getDbInfo();
+      app.listen(PORT, '0.0.0.0', () => {
+        console.log(`[ArjunoPOS] Server (${info.driver}) berjalan di http://0.0.0.0:${PORT} (${info.target})`);
+      });
+    })
+    .catch((err) => {
+      console.error('[ArjunoPOS] Gagal inisialisasi database:', err);
+      process.exit(1);
+    });
 }
 
 export default app;

@@ -23,6 +23,7 @@ export function DashboardView() {
     setActiveNav,
     setReceiptOrder,
     loadDemoData,
+    allowDemoSeed,
     seeding,
   } = usePos();
 
@@ -84,7 +85,7 @@ export function DashboardView() {
     };
   }, [orders, customers, expenses, products]);
 
-  const showEmptySeedBanner = products.length === 0 && !settings?.demoSeeded;
+  const showEmptySeedBanner = allowDemoSeed && products.length === 0 && !settings?.demoSeeded;
 
   return (
     <div className="space-y-6">
