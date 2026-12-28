@@ -30,7 +30,7 @@ import { seedDemoData } from './seed.ts';
 ensureInitialAdmin();
 
 const app = express();
-app.use(express.json({ limit: '2mb' }));
+app.use(express.json({ limit: '5mb' }));
 
 const SESSION_COOKIE = 'arjunopos_session';
 
@@ -646,21 +646,88 @@ app.post('/api/procurements/:id/cancel', requireAuth, (req: AuthedRequest, res) 
 });
 
 // --- Customers ---
-app.post('/api/customers', requireAuth, (req, res) => {
+app.post('/api/customers', requireAuth, (req: AuthedRequest, res) => {
   const b = req.body || {};
   const id = b.id || genId('cus');
+  const existing = b.id ? getDoc<Record<string, unknown>>('customers', String(b.id)) : null;
+
+  const parseCoord = (val: unknown, min: number, max: number): number | null => {
+    if (val === null || val === undefined || val === '') return null;
+    const n = Number(val);
+    if (!Number.isFinite(n) || n < min || n > max) return null;
+    return Number(n.toFixed(6));
+  };
+
+  const nextLat =
+    b.latitude !== undefined ? parseCoord(b.latitude, -90, 90) : (existing?.latitude as number | null) ?? null;
+  const nextLng =
+    b.longitude !== undefined ? parseCoord(b.longitude, -180, 180) : (existing?.longitude as number | null) ?? null;
+
+  const rawPhoto =
+    b.storePhotoUrl !== undefined
+      ? String(b.storePhotoUrl || '').trim()
+      : String(existing?.storePhotoUrl || '');
+  const safePhoto =
+    !rawPhoto
+      ? ''
+      : rawPhoto.startsWith('data:image/') ||
+          rawPhoto.startsWith('https://') ||
+          rawPhoto.startsWith('http://') ||
+          rawPhoto.startsWith('/')
+        ? rawPhoto.slice(0, 900_000)
+        : '';
+
+  let nextMapsUrl =
+    b.mapsUrl !== undefined
+      ? clampStr(b.mapsUrl, 500)
+      : String(existing?.mapsUrl || '');
+  if (!nextMapsUrl && nextLat !== null && nextLng !== null) {
+    nextMapsUrl = `https://www.google.com/maps?q=${nextLat},${nextLng}`;
+  }
+
+  const locationChanged =
+    safePhoto !== String(existing?.storePhotoUrl || '') ||
+    nextMapsUrl !== String(existing?.mapsUrl || '') ||
+    nextLat !== ((existing?.latitude as number | null) ?? null) ||
+    nextLng !== ((existing?.longitude as number | null) ?? null);
+
+  const locationUpdatedAt = locationChanged
+    ? nowIso()
+    : String(existing?.locationUpdatedAt || '');
+  const locationUpdatedBy = locationChanged
+    ? req.user!.name
+    : String(existing?.locationUpdatedBy || '');
+
   const saved = putDoc('customers', id, {
     ownerId: 'local',
-    name: clampStr(b.name, 120),
-    group: ['umum', 'warkop', 'reseller', 'kafe'].includes(b.group) ? b.group : 'umum',
-    phone: clampStr(b.phone, 32),
-    address: clampStr(b.address, 240),
-    district: clampStr(b.district, 60),
-    points: Math.max(0, Number(b.points) || 0),
-    walletBalance: Math.max(0, Number(b.walletBalance) || 0),
-    totalSpent: Math.max(0, Number(b.totalSpent) || 0),
-    debtBalance: Math.max(0, Number(b.debtBalance) || 0),
+    name: clampStr(b.name ?? existing?.name, 120),
+    group: ['umum', 'warkop', 'reseller', 'kafe'].includes(b.group)
+      ? b.group
+      : (existing?.group as string) || 'umum',
+    phone: clampStr(b.phone ?? existing?.phone, 32),
+    address: clampStr(b.address ?? existing?.address, 240),
+    district: clampStr(b.district ?? existing?.district, 60),
+    storePhotoUrl: safePhoto,
+    mapsUrl: nextMapsUrl,
+    latitude: nextLat,
+    longitude: nextLng,
+    locationUpdatedAt,
+    locationUpdatedBy,
+    points: Math.max(0, Number(b.points ?? existing?.points) || 0),
+    walletBalance: Math.max(0, Number(b.walletBalance ?? existing?.walletBalance) || 0),
+    totalSpent: Math.max(0, Number(b.totalSpent ?? existing?.totalSpent) || 0),
+    debtBalance: Math.max(0, Number(b.debtBalance ?? existing?.debtBalance) || 0),
   });
+
+  if (locationChanged) {
+    logAudit(
+      req.user!,
+      existing ? 'UPDATE_LOKASI_TOKO' : 'TAMBAH_PELANGGAN',
+      'Pelanggan',
+      String(saved.name),
+      `Memperbarui foto/lokasi Maps toko${nextLat !== null && nextLng !== null ? ` (${nextLat}, ${nextLng})` : ''}`
+    );
+  }
   res.json(saved);
 });
 

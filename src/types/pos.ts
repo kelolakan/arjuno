@@ -166,6 +166,12 @@ export interface Customer extends BaseDoc {
   phone: string;
   address: string;
   district: string;
+  storePhotoUrl?: string;
+  mapsUrl?: string;
+  latitude?: number | null;
+  longitude?: number | null;
+  locationUpdatedAt?: string;
+  locationUpdatedBy?: string;
   points: number;
   walletBalance: number;
   totalSpent: number;

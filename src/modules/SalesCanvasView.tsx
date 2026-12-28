@@ -1,10 +1,13 @@
 import { useMemo, useState } from 'react';
 import {
+  Camera,
   CheckCircle2,
   ClipboardCheck,
+  ExternalLink,
   MapPin,
   MessageCircle,
   Minus,
+  Navigation,
   Plus,
   Printer,
   Receipt,
@@ -14,8 +17,10 @@ import {
   Wallet,
   X,
 } from 'lucide-react';
+import { CustomerLocationFields, StorePhotoLightbox } from '../components/CustomerLocationFields';
 import { usePos } from '../context/PosContext';
 import { formatDateTimeID, formatRp, toJsDate } from '../utils/format';
+import { getCustomerMapsHref } from '../utils/storeLocation';
 import type { CartItem, Customer, CustomerGroup, Order, PaymentMethod, Product } from '../types/pos';
 
 type SalesTab = 'rute' | 'order' | 'tagih' | 'rekap';
@@ -114,15 +119,53 @@ export function SalesCanvasView() {
   const [checkinCustomer, setCheckinCustomer] = useState<Customer | null>(null);
   const [checkinNote, setCheckinNote] = useState('');
 
-  // Quick Add Mitra modal
+  // Quick Add / Edit Mitra modal (supports new & existing customers with photo + GPS/Maps)
   const [addMitraOpen, setAddMitraOpen] = useState(false);
+  const [editingMitra, setEditingMitra] = useState<Customer | null>(null);
   const [mitraForm, setMitraForm] = useState({
     name: '',
     group: 'warkop' as CustomerGroup,
     phone: '',
     address: '',
     district: 'Prigen',
+    storePhotoUrl: '',
+    mapsUrl: '',
+    latitude: null as number | null,
+    longitude: null as number | null,
   });
+  const [lightboxCustomer, setLightboxCustomer] = useState<Customer | null>(null);
+
+  const openNewMitraModal = () => {
+    setEditingMitra(null);
+    setMitraForm({
+      name: '',
+      group: 'warkop',
+      phone: '',
+      address: '',
+      district: 'Prigen',
+      storePhotoUrl: '',
+      mapsUrl: '',
+      latitude: null,
+      longitude: null,
+    });
+    setAddMitraOpen(true);
+  };
+
+  const openEditMitraLocation = (cust: Customer) => {
+    setEditingMitra(cust);
+    setMitraForm({
+      name: cust.name,
+      group: cust.group,
+      phone: cust.phone || '',
+      address: cust.address || '',
+      district: cust.district || 'Prigen',
+      storePhotoUrl: cust.storePhotoUrl || '',
+      mapsUrl: cust.mapsUrl || '',
+      latitude: cust.latitude ?? null,
+      longitude: cust.longitude ?? null,
+    });
+    setAddMitraOpen(true);
+  };
 
   // Collect Piutang modal
   const [collectOrder, setCollectOrder] = useState<Order | null>(null);
@@ -364,17 +407,33 @@ export function SalesCanvasView() {
     e.preventDefault();
     if (!mitraForm.name.trim()) return;
     await saveCustomer({
+      id: editingMitra?.id,
       name: mitraForm.name,
       group: mitraForm.group,
       phone: mitraForm.phone,
       address: mitraForm.address,
       district: mitraForm.district,
-      points: 0,
-      walletBalance: 0,
-      totalSpent: 0,
-      debtBalance: 0,
+      storePhotoUrl: mitraForm.storePhotoUrl,
+      mapsUrl: mitraForm.mapsUrl,
+      latitude: mitraForm.latitude,
+      longitude: mitraForm.longitude,
+      points: editingMitra?.points ?? 0,
+      walletBalance: editingMitra?.walletBalance ?? 0,
+      totalSpent: editingMitra?.totalSpent ?? 0,
+      debtBalance: editingMitra?.debtBalance ?? 0,
     });
-    setMitraForm({ name: '', group: 'warkop', phone: '', address: '', district: 'Prigen' });
+    setEditingMitra(null);
+    setMitraForm({
+      name: '',
+      group: 'warkop',
+      phone: '',
+      address: '',
+      district: 'Prigen',
+      storePhotoUrl: '',
+      mapsUrl: '',
+      latitude: null,
+      longitude: null,
+    });
     setAddMitraOpen(false);
   };
 
@@ -458,7 +517,7 @@ export function SalesCanvasView() {
               </div>
               <button
                 type="button"
-                onClick={() => setAddMitraOpen(true)}
+                onClick={openNewMitraModal}
                 className="min-h-[44px] inline-flex items-center gap-1.5 px-3.5 text-xs font-semibold bg-amber-700 text-white rounded-lg hover:bg-amber-800 whitespace-nowrap shrink-0"
               >
                 <UserPlus className="w-4 h-4" />
@@ -493,6 +552,7 @@ export function SalesCanvasView() {
             <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
               {filteredCustomers.map((cust) => {
                 const todayStatus = visitedTodayIds.get(cust.id);
+                const mapsHref = getCustomerMapsHref(cust);
                 const waHref = buildWaHref(
                   cust.phone,
                   `Halo ${cust.name}, saya sales dari ${storeName}. Hari ini rute pengiriman kami melintas area ${cust.district}. Apakah ada kebutuhan stok kopi bubuk?`
@@ -502,7 +562,25 @@ export function SalesCanvasView() {
                     key={cust.id}
                     className="bg-white border border-stone-200 rounded-xl p-4 flex flex-col justify-between gap-3"
                   >
-                    <div className="space-y-1.5">
+                    <div className="space-y-2">
+                      {cust.storePhotoUrl && (
+                        <button
+                          type="button"
+                          onClick={() => setLightboxCustomer(cust)}
+                          className="w-full h-32 rounded-lg overflow-hidden border border-stone-200 bg-stone-100 block group relative"
+                          title="Klik untuk memperbesar foto tampak depan toko"
+                        >
+                          <img
+                            src={cust.storePhotoUrl}
+                            alt={`Tampak depan ${cust.name}`}
+                            className="w-full h-full object-cover group-hover:scale-[1.02] transition-transform"
+                          />
+                          <span className="absolute bottom-1.5 right-1.5 px-2 py-0.5 rounded bg-stone-900/75 text-[10px] font-medium text-white">
+                            Tampak Depan
+                          </span>
+                        </button>
+                      )}
+
                       <div className="flex items-start justify-between gap-2">
                         <div className="min-w-0">
                           <h3 className="font-display text-sm font-bold text-stone-900 truncate">{cust.name}</h3>
@@ -522,6 +600,35 @@ export function SalesCanvasView() {
                       </div>
 
                       <p className="text-xs text-stone-600 line-clamp-2">{cust.address || 'Alamat belum dicatat'}</p>
+
+                      {/* Storefront Photo & Google Maps quick actions */}
+                      <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                        {mapsHref ? (
+                          <a
+                            href={mapsHref}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold bg-blue-50 text-blue-800 border border-blue-200 rounded-md hover:bg-blue-100"
+                          >
+                            <Navigation className="w-3 h-3" />
+                            Google Maps
+                            <ExternalLink className="w-2.5 h-2.5 opacity-75" />
+                          </a>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 px-2 py-1 text-[11px] text-stone-500 bg-stone-100 rounded-md">
+                            <MapPin className="w-3 h-3" />
+                            Maps belum ditandai
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => openEditMitraLocation(cust)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium bg-amber-50 text-amber-900 border border-amber-200 rounded-md hover:bg-amber-100"
+                        >
+                          <Camera className="w-3 h-3" />
+                          {cust.storePhotoUrl || mapsHref ? 'Edit Foto/Maps' : 'Tambah Foto & Maps'}
+                        </button>
+                      </div>
 
                       <div className="flex items-center justify-between pt-1 text-xs">
                         <span className="text-stone-500 font-mono">{cust.phone || 'Tanpa nomor'}</span>
@@ -1259,16 +1366,25 @@ export function SalesCanvasView() {
         </div>
       )}
 
-      {/* Quick Add Mitra Modal */}
+      {/* Quick Add / Edit Mitra Modal */}
       {addMitraOpen && (
         <div className="fixed inset-0 z-50 bg-stone-950/50 flex items-end sm:items-center justify-center sm:p-4">
           <form
             onSubmit={handleAddMitra}
-            className="bg-white w-full sm:max-w-md rounded-t-2xl sm:rounded-2xl border border-stone-200 p-5 space-y-3 text-xs"
+            className="bg-white w-full sm:max-w-md max-h-[92vh] overflow-y-auto rounded-t-2xl sm:rounded-2xl border border-stone-200 p-5 space-y-3 text-xs"
           >
             <div className="flex items-center justify-between">
-              <h3 className="font-display text-base font-bold text-stone-900">Tambah Mitra Baru di Lapangan</h3>
-              <button type="button" onClick={() => setAddMitraOpen(false)} className="p-1.5 text-stone-500">
+              <h3 className="font-display text-base font-bold text-stone-900">
+                {editingMitra ? 'Update Data, Foto & Lokasi Toko' : 'Tambah Mitra Baru di Lapangan'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => {
+                  setAddMitraOpen(false);
+                  setEditingMitra(null);
+                }}
+                className="p-1.5 text-stone-500"
+              >
                 <X className="w-4 h-4" />
               </button>
             </div>
@@ -1321,15 +1437,28 @@ export function SalesCanvasView() {
               placeholder="Alamat lengkap / patokan jalan"
               className="w-full min-h-[44px] px-3 border border-stone-200 rounded-lg"
             />
+
+            <CustomerLocationFields
+              value={{
+                storePhotoUrl: mitraForm.storePhotoUrl,
+                mapsUrl: mitraForm.mapsUrl,
+                latitude: mitraForm.latitude,
+                longitude: mitraForm.longitude,
+              }}
+              onChange={(loc) => setMitraForm({ ...mitraForm, ...loc })}
+            />
+
             <button
               type="submit"
               className="w-full min-h-[46px] text-xs font-semibold bg-amber-700 text-white rounded-xl hover:bg-amber-800"
             >
-              Simpan Mitra Baru
+              {editingMitra ? 'Simpan Perubahan Mitra' : 'Simpan Mitra Baru'}
             </button>
           </form>
         </div>
       )}
+
+      <StorePhotoLightbox customer={lightboxCustomer} onClose={() => setLightboxCustomer(null)} />
 
       {/* Collect Piutang Modal */}
       {collectOrder && (
