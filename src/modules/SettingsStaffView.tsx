@@ -262,6 +262,8 @@ export function SettingsStaffView() {
               </p>
               <input
                 type="text"
+                name="staff-fullname"
+                autoComplete="off"
                 required
                 value={stName}
                 onChange={(e) => setStName(e.target.value)}
@@ -270,19 +272,23 @@ export function SettingsStaffView() {
               />
               <input
                 type="text"
+                name="staff-new-username"
+                autoComplete="off"
                 required
                 value={stUsername}
                 onChange={(e) => setStUsername(e.target.value.toLowerCase().replace(/[^a-z0-9._-]/g, ''))}
-                placeholder="Username login (cth: kasir1, sales_rudi)"
+                placeholder="Username login staf (cth: kasir1, sales_rudi)"
                 className="w-full px-3 py-2 font-mono border border-stone-200 rounded-lg"
               />
               <input
                 type="password"
+                name="staff-new-password"
+                autoComplete="new-password"
                 required={!editingStaffId}
-                minLength={4}
+                minLength={6}
                 value={stPassword}
                 onChange={(e) => setStPassword(e.target.value)}
-                placeholder={editingStaffId ? 'Password baru (kosongkan jika tidak diubah)' : 'Password awal (min. 4 karakter)'}
+                placeholder={editingStaffId ? 'Password baru (kosongkan jika tidak diubah)' : 'Password awal (min. 6 karakter)'}
                 className="w-full px-3 py-2 border border-stone-200 rounded-lg"
               />
               <div className="grid grid-cols-2 gap-2">
