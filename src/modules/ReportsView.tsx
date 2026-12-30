@@ -21,7 +21,9 @@ export function ReportsView() {
     const opExpenses = expenses
       .filter((e) => e.entryType === 'expense')
       .reduce((s, e) => s + e.amount, 0);
-    const netProfit = grossProfit - opExpenses;
+    const shrinkageEntries = expenses.filter((e) => e.entryType === 'shrinkage');
+    const shrinkageLoss = shrinkageEntries.reduce((s, e) => s + e.amount, 0);
+    const netProfit = grossProfit - opExpenses - shrinkageLoss;
     const totalTaxCollected = valid.reduce((s, o) => s + o.taxAmount, 0);
 
     // Product performance
@@ -61,6 +63,8 @@ export function ReportsView() {
       grossProfit,
       grossMarginPct,
       opExpenses,
+      shrinkageLoss,
+      shrinkageCount: shrinkageEntries.length,
       netProfit,
       totalTaxCollected,
       productRows,
@@ -104,6 +108,7 @@ export function ReportsView() {
           ['COGS (Cost of Goods Sold)', -analytics.cogs],
           ['Gross Profit', analytics.grossProfit],
           ['Operating Expenses', -analytics.opExpenses],
+          ['Kerugian Barang Rusak / Expired (Shrinkage)', -analytics.shrinkageLoss],
           ['Net Profit', analytics.netProfit],
         ]
       );
@@ -180,6 +185,13 @@ export function ReportsView() {
             <div className="py-2.5 flex justify-between text-stone-600">
               <span>Operating Expenses</span>
               <span className="font-mono">-{formatRp(analytics.opExpenses)}</span>
+            </div>
+            <div className="py-2.5 flex justify-between text-red-700">
+              <span>
+                Kerugian Barang Rusak / Expired (Shrinkage)
+                {analytics.shrinkageCount > 0 ? ` · ${analytics.shrinkageCount} kejadian` : ''}
+              </span>
+              <span className="font-mono">-{formatRp(analytics.shrinkageLoss)}</span>
             </div>
             <div className="py-3.5 flex justify-between text-base font-bold text-stone-900 border-t-2 border-stone-300">
               <span>Net Profit (Laba Bersih)</span>

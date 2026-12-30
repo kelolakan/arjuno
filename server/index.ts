@@ -594,6 +594,7 @@ app.post('/api/products/:id/adjust-stock', requireAuth, asyncHandler(async (req:
     if (!prod) return null;
     const isSub = movementType === 'adjustment_sub' || movementType === 'damaged';
     const delta = isSub ? -quantity : quantity;
+    const actualRemoved = isSub ? Math.min(prod.stock, quantity) : 0;
     const nextStock = Math.max(0, prod.stock + delta);
     const updated = await putDoc('products', productId, { ...prod, stock: nextStock });
     const refCode = genInvoiceCode('ADJ');
@@ -610,6 +611,28 @@ app.post('/api/products/:id/adjust-stock', requireAuth, asyncHandler(async (req:
       referenceCode: refCode,
       performedBy: req.user!.name,
     });
+
+    // If stock is written off due to damage/expiry, record Inventory reduction + Shrinkage Expense for P&L
+    if (movementType === 'damaged' && actualRemoved > 0) {
+      const lossValue = Math.round(actualRemoved * (Number(prod.purchasePrice) || 0));
+      if (lossValue > 0) {
+        await adjustAccountBalance('1200', -lossValue, true);
+        await adjustAccountBalance('6040', lossValue);
+        await putDoc('expenses', genId('jrn'), {
+          ownerId: 'local',
+          entryType: 'shrinkage',
+          referenceCode: refCode,
+          debitAccount: '6040 Beban Kerusakan & Expired (Shrinkage)',
+          creditAccount: '1200 Persediaan Kopi (Inventory)',
+          category: 'Stok Rusak / Expired (Gudang)',
+          description: `${prod.name} (${actualRemoved} unit × Rp${(Number(prod.purchasePrice) || 0).toLocaleString('id-ID')})${note ? ` — ${note}` : ''}`,
+          amount: lossValue,
+          paymentMethod: 'Write-off Stok',
+          recordedBy: req.user!.name,
+        });
+      }
+    }
+
     await logAudit(req.user!, 'SESUAIKAN_STOK', 'Inventori', prod.name, `${delta >= 0 ? '+' : ''}${delta} (${prod.stock} -> ${nextStock})`);
     return updated;
   });
@@ -1374,11 +1397,26 @@ app.post('/api/orders/:id/payment', requireAuth, asyncHandler(async (req: Authed
 
 app.post('/api/orders/:id/refund', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
   const orderId = String(req.params.id);
-  const refundAmount = Math.max(0, Math.round(Number(req.body?.refundAmount) || 0));
-  const restock = Boolean(req.body?.restock);
-  const reason = clampStr(req.body?.reason || 'Retur / Refund', 160);
-  if (refundAmount <= 0) {
-    res.status(400).json({ error: 'Nominal refund harus lebih dari 0.' });
+  const rawReturnedItems = Array.isArray(req.body?.returnedItems)
+    ? (req.body.returnedItems as { productId: string; quantity: number }[]).filter(
+        (it) => it && it.productId && Number(it.quantity) > 0
+      )
+    : [];
+  const manualRefundAmount = Math.max(0, Math.round(Number(req.body?.refundAmount) || 0));
+  const rawCondition = String(req.body?.returnCondition || '');
+  const returnCondition: 'resellable' | 'damaged' =
+    rawCondition === 'damaged' || rawCondition === 'resellable'
+      ? rawCondition
+      : req.body?.restock
+        ? 'resellable'
+        : 'damaged';
+  const reason = clampStr(
+    req.body?.reason || (returnCondition === 'damaged' ? 'Retur barang rusak kemasan / expired' : 'Retur barang layak jual'),
+    160
+  );
+
+  if (rawReturnedItems.length === 0 && manualRefundAmount <= 0) {
+    res.status(400).json({ error: 'Pilih minimal 1 item retur atau masukkan nominal refund lebih dari 0.' });
     return;
   }
 
@@ -1394,29 +1432,84 @@ app.post('/api/orders/:id/refund', requireAuth, asyncHandler(async (req: AuthedR
       dueAmount: number;
       refundedAmount: number;
       note: string;
-      items: { productId: string; quantity: number }[];
+      items: {
+        productId: string;
+        sku: string;
+        name: string;
+        unitSymbol: string;
+        quantity: number;
+        returnedQty?: number;
+        unitPrice: number;
+        purchasePrice: number;
+        discount: number;
+        taxRate: number;
+        subtotal: number;
+      }[];
     }>('orders', orderId);
     if (!order || order.status === 'refunded') return null;
 
     const maxRefundable = Math.max(0, order.grandTotal - order.refundedAmount);
-    const actualRefund = Math.min(maxRefundable, refundAmount);
+    if (maxRefundable <= 0) return null;
+
+    let computedRefundFromItems = 0;
+    let returnedCogs = 0;
+    const processedReturns: { productId: string; name: string; quantity: number; purchasePrice: number }[] = [];
+
+    const nextItems = order.items.map((item) => {
+      const reqItem = rawReturnedItems.find((r) => r.productId === item.productId);
+      if (!reqItem) return item;
+      const alreadyReturned = Math.max(0, Number(item.returnedQty) || 0);
+      const remainingQty = Math.max(0, item.quantity - alreadyReturned);
+      const qtyToReturn = Math.min(remainingQty, Math.max(0, Math.round(Number(reqItem.quantity) || 0)));
+      if (qtyToReturn <= 0) return item;
+
+      const unitNet = item.quantity > 0 ? item.subtotal / item.quantity : item.unitPrice;
+      const taxMultiplier = 1 + (Number(item.taxRate) || 0) / 100;
+      computedRefundFromItems += Math.round(unitNet * qtyToReturn * taxMultiplier);
+      returnedCogs += Math.round((Number(item.purchasePrice) || 0) * qtyToReturn);
+      processedReturns.push({
+        productId: item.productId,
+        name: item.name,
+        quantity: qtyToReturn,
+        purchasePrice: Number(item.purchasePrice) || 0,
+      });
+
+      return { ...item, returnedQty: alreadyReturned + qtyToReturn };
+    });
+
+    const requestedRefund = manualRefundAmount > 0 ? manualRefundAmount : computedRefundFromItems;
+    const actualRefund = Math.min(maxRefundable, Math.max(0, requestedRefund));
     if (actualRefund <= 0) return null;
 
+    // Fallback prorated COGS when refunding by manual amount without item breakdown
+    if (processedReturns.length === 0 && order.grandTotal > 0 && order.cogsTotal > 0) {
+      const remainingBase = Math.max(1, order.grandTotal - order.refundedAmount);
+      const ratio = Math.min(1, actualRefund / remainingBase);
+      returnedCogs = Math.round(order.cogsTotal * ratio);
+    }
+    returnedCogs = Math.min(order.cogsTotal, Math.max(0, returnedCogs));
+
     const totalRefund = order.refundedAmount + actualRefund;
-    const isFull = totalRefund >= order.grandTotal;
-    // Reduce remaining dueAmount first, then refund cash for the paid portion
+    const allItemsReturned = nextItems.every((it) => (Number(it.returnedQty) || 0) >= it.quantity);
+    const isFull = totalRefund >= order.grandTotal || (processedReturns.length > 0 && allItemsReturned);
+
+    // Reduce remaining dueAmount (Piutang Dagang) FIRST, then refund cash for the paid portion
     const debtReduced = Math.min(order.dueAmount, actualRefund);
     const cashReturned = Math.max(0, actualRefund - debtReduced);
     const nextDue = Math.max(0, order.dueAmount - debtReduced);
     const nextPaymentStatus = nextDue <= 0 ? (order.paidAmount > 0 ? 'paid' : 'unpaid') : 'partial';
+    const nextCogsTotal = Math.max(0, order.cogsTotal - returnedCogs);
 
+    const conditionLabel = returnCondition === 'damaged' ? 'Rusak/Expired' : 'Layak Jual';
     const saved = await putDoc('orders', orderId, {
       ...order,
+      items: nextItems,
       status: isFull ? 'refunded' : 'partial_refund',
       refundedAmount: totalRefund,
+      cogsTotal: nextCogsTotal,
       dueAmount: nextDue,
       paymentStatus: nextPaymentStatus,
-      note: clampStr(`${order.note ? order.note + ' | ' : ''}Refund: ${reason}`, 240),
+      note: clampStr(`${order.note ? order.note + ' | ' : ''}Retur (${conditionLabel}): ${reason}`, 240),
     });
 
     // Reverse customer debt & totalSpent
@@ -1431,9 +1524,22 @@ app.post('/api/orders/:id/refund', requireAuth, asyncHandler(async (req: AuthedR
       }
     }
 
-    // Restock items if requested on full refund
-    if (restock && isFull) {
-      for (const item of order.items) {
+    // Handle physical items: resellable -> restock + Inventory debit; damaged/expired -> write-off + Shrinkage Expense
+    const itemsToProcess =
+      processedReturns.length > 0
+        ? processedReturns
+        : isFull
+          ? order.items.map((it) => ({
+              productId: it.productId,
+              name: it.name,
+              quantity: Math.max(0, it.quantity - (Number(it.returnedQty) || 0)),
+              purchasePrice: Number(it.purchasePrice) || 0,
+            }))
+          : [];
+
+    if (returnCondition === 'resellable') {
+      for (const item of itemsToProcess) {
+        if (item.quantity <= 0) continue;
         const prod = await getDoc<{ name: string; stock: number; purchasePrice: number }>('products', item.productId);
         if (prod) {
           const nextStock = prod.stock + item.quantity;
@@ -1447,19 +1553,56 @@ app.post('/api/orders/:id/refund', requireAuth, asyncHandler(async (req: AuthedR
             previousStock: prod.stock,
             newStock: nextStock,
             unitCost: prod.purchasePrice,
-            note: `Retur/Refund ${order.code}: ${reason}`,
+            note: `Retur Layak Jual ${order.code}: ${reason}`,
             referenceCode: order.code,
             performedBy: req.user!.name,
           });
         }
       }
-      if (order.cogsTotal > 0) {
-        await adjustAccountBalance('1200', order.cogsTotal);
-        await adjustAccountBalance('5010', -order.cogsTotal, true);
+      if (returnedCogs > 0) {
+        await adjustAccountBalance('1200', returnedCogs);
+        await adjustAccountBalance('5010', -returnedCogs, true);
+      }
+    } else {
+      // Damaged / Expired return: do NOT return to sellable stock; record shrinkage loss in P&L
+      for (const item of itemsToProcess) {
+        if (item.quantity <= 0) continue;
+        const prod = await getDoc<{ name: string; stock: number; purchasePrice: number }>('products', item.productId);
+        if (prod) {
+          await putDoc('stockMovements', genId('smv'), {
+            ownerId: 'local',
+            productId: prod.id,
+            productName: clampStr(prod.name, 120),
+            movementType: 'damaged',
+            quantityChange: 0,
+            previousStock: prod.stock,
+            newStock: prod.stock,
+            unitCost: item.purchasePrice || prod.purchasePrice,
+            note: `Retur Rusak/Expired (${item.quantity} unit tidak masuk stok) ${order.code}: ${reason}`,
+            referenceCode: order.code,
+            performedBy: req.user!.name,
+          });
+        }
+      }
+      if (returnedCogs > 0) {
+        await adjustAccountBalance('5010', -returnedCogs, true);
+        await adjustAccountBalance('6040', returnedCogs);
+        await putDoc('expenses', genId('jrn'), {
+          ownerId: 'local',
+          entryType: 'shrinkage',
+          referenceCode: order.code,
+          debitAccount: '6040 Beban Kerusakan & Expired (Shrinkage)',
+          creditAccount: '5010 Harga Pokok Penjualan / HPP (COGS)',
+          category: 'Retur Rusak / Expired',
+          description: `Kerugian HPP retur ${order.code} — ${order.customerName} (${reason})`,
+          amount: returnedCogs,
+          paymentMethod: debtReduced > 0 ? 'Potong Piutang & Write-off' : 'Refund & Write-off',
+          recordedBy: req.user!.name,
+        });
       }
     }
 
-    // Reverse COA & open register
+    // Reverse Revenue & Receivable / Cash
     await adjustAccountBalance('4010', -actualRefund, true);
     if (debtReduced > 0) await adjustAccountBalance('1100', -debtReduced, true);
     if (cashReturned > 0) {
@@ -1491,12 +1634,12 @@ app.post('/api/orders/:id/refund', requireAuth, asyncHandler(async (req: AuthedR
       ownerId: 'local',
       entryType: 'cash_adjustment',
       referenceCode: order.code,
-      debitAccount: '4010 Sales Revenue (Penjualan Kopi)',
-      creditAccount: debtReduced > 0 && cashReturned === 0 ? '1100 Accounts Receivable (Piutang)' : '1010 Cash on Hand (Kas Prigen)',
-      category: 'Retur / Refund Penjualan',
-      description: `Refund ${order.code} — ${order.customerName} (${reason})`,
+      debitAccount: '4010 Penjualan Kopi (Sales Revenue)',
+      creditAccount: debtReduced > 0 && cashReturned === 0 ? '1100 Piutang Usaha (Accounts Receivable)' : '1010 Kas Operasional (Cash on Hand)',
+      category: `Retur Penjualan (${conditionLabel})`,
+      description: `Retur ${order.code} — ${order.customerName} (${reason})`,
       amount: actualRefund,
-      paymentMethod: cashReturned > 0 ? 'Tunai' : 'Potong Piutang',
+      paymentMethod: cashReturned > 0 ? (debtReduced > 0 ? 'Potong Piutang + Tunai' : 'Tunai') : 'Potong Piutang',
       recordedBy: req.user!.name,
     });
 
@@ -1505,7 +1648,7 @@ app.post('/api/orders/:id/refund', requireAuth, asyncHandler(async (req: AuthedR
       'REFUND_ORDER',
       'Pesanan',
       order.code,
-      `Refund Rp${actualRefund.toLocaleString('id-ID')} (${restock && isFull ? 'Stok dikembalikan' : 'Tanpa retur stok'})`
+      `Retur Rp${actualRefund.toLocaleString('id-ID')} [${conditionLabel}] (Potong Piutang Rp${debtReduced.toLocaleString('id-ID')}, HPP Rugi Rp${(returnCondition === 'damaged' ? returnedCogs : 0).toLocaleString('id-ID')})`
     );
     return saved;
   });

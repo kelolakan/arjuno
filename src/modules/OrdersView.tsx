@@ -24,14 +24,15 @@ export function OrdersView() {
 
   const [refundModalOrder, setRefundModalOrder] = useState<Order | null>(null);
   const [refundAmount, setRefundAmount] = useState<number>(0);
-  const [restock, setRestock] = useState(true);
+  const [returnCondition, setReturnCondition] = useState<'resellable' | 'damaged'>('damaged');
+  const [returnQtyMap, setReturnQtyMap] = useState<Record<string, number>>({});
   const [refundReason, setRefundReason] = useState('');
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return orders.filter((o) => {
       if (filter === 'paid' && !(o.status === 'completed' && o.paymentStatus === 'paid')) return false;
-      if (filter === 'due' && !(o.status === 'completed' && o.dueAmount > 0)) return false;
+      if (filter === 'due' && !((o.status === 'completed' || o.status === 'partial_refund') && o.dueAmount > 0)) return false;
       if (filter === 'hold' && o.status !== 'hold') return false;
       if (filter === 'refunded' && !(o.status === 'refunded' || o.status === 'partial_refund')) return false;
       if (!q) return true;
@@ -50,11 +51,38 @@ export function OrdersView() {
     setPayNote('');
   };
 
+  const computeReturnSummary = (order: Order, qtyMap: Record<string, number>) => {
+    let itemsRefund = 0;
+    let itemsCogs = 0;
+    let totalUnits = 0;
+    order.items.forEach((it) => {
+      const q = Math.max(0, Number(qtyMap[it.productId]) || 0);
+      if (q <= 0) return;
+      totalUnits += q;
+      const unitNet = it.quantity > 0 ? it.subtotal / it.quantity : it.unitPrice;
+      const taxMul = 1 + (Number(it.taxRate) || 0) / 100;
+      itemsRefund += Math.round(unitNet * q * taxMul);
+      itemsCogs += Math.round((Number(it.purchasePrice) || 0) * q);
+    });
+    const maxRefundable = Math.max(0, order.grandTotal - order.refundedAmount);
+    return {
+      totalUnits,
+      itemsRefund: Math.min(maxRefundable, itemsRefund),
+      itemsCogs: Math.min(order.cogsTotal, itemsCogs),
+      maxRefundable,
+    };
+  };
+
   const handleOpenRefund = (order: Order) => {
+    const initMap: Record<string, number> = {};
+    order.items.forEach((it) => {
+      initMap[it.productId] = 0;
+    });
     setRefundModalOrder(order);
-    setRefundAmount(order.grandTotal - order.refundedAmount);
-    setRestock(true);
-    setRefundReason('Retur kemasan / batal beli');
+    setReturnQtyMap(initMap);
+    setRefundAmount(0);
+    setReturnCondition('damaged');
+    setRefundReason('Retur kemasan rusak / expired');
   };
 
   return (
@@ -292,71 +320,231 @@ export function OrdersView() {
         </div>
       )}
 
-      {/* Refund Modal */}
-      {refundModalOrder && (
-        <div className="fixed inset-0 z-50 bg-stone-950/50 flex items-center justify-center p-4">
-          <div className="bg-white border border-stone-200 rounded-xl max-w-md w-full p-5 space-y-4">
-            <div className="flex items-center justify-between">
-              <h3 className="font-display text-base font-bold text-stone-900">
-                Proses Retur / Refund · {refundModalOrder.code}
-              </h3>
-              <button type="button" onClick={() => setRefundModalOrder(null)} className="text-stone-500 hover:text-stone-900">
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="space-y-3">
-              <div>
-                <label className="block text-xs text-stone-600 mb-1">Nominal Refund (Maks {formatRp(refundModalOrder.grandTotal - refundModalOrder.refundedAmount)})</label>
-                <input
-                  type="number"
-                  min={1}
-                  max={refundModalOrder.grandTotal - refundModalOrder.refundedAmount}
-                  value={refundAmount}
-                  onChange={(e) => setRefundAmount(Number(e.target.value) || 0)}
-                  className="w-full px-3 py-2 text-sm font-mono border border-stone-200 rounded-lg tabular-nums"
-                />
+      {/* Refund / Retur Modal */}
+      {refundModalOrder && (() => {
+        const summary = computeReturnSummary(refundModalOrder, returnQtyMap);
+        const effectiveRefund = Math.min(summary.maxRefundable, Math.max(0, refundAmount));
+        const debtCut = Math.min(refundModalOrder.dueAmount, effectiveRefund);
+        const cashBack = Math.max(0, effectiveRefund - debtCut);
+        const estLossCogs =
+          returnCondition === 'damaged'
+            ? summary.totalUnits > 0
+              ? summary.itemsCogs
+              : summary.maxRefundable > 0
+                ? Math.round(refundModalOrder.cogsTotal * Math.min(1, effectiveRefund / summary.maxRefundable))
+                : 0
+            : 0;
+        const returnedItemsPayload = refundModalOrder.items
+          .map((it) => ({ productId: it.productId, quantity: Math.max(0, Number(returnQtyMap[it.productId]) || 0) }))
+          .filter((it) => it.quantity > 0);
+
+        return (
+          <div className="fixed inset-0 z-50 bg-stone-950/50 flex items-center justify-center p-4">
+            <div className="bg-white border border-stone-200 rounded-xl max-w-lg w-full max-h-[92vh] overflow-y-auto p-5 space-y-4">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h3 className="font-display text-base font-bold text-stone-900">
+                    Retur Barang / Refund · {refundModalOrder.code}
+                  </h3>
+                  <p className="text-xs text-stone-500">
+                    {refundModalOrder.customerName}
+                    {refundModalOrder.dueAmount > 0 ? ` · Sisa Piutang ${formatRp(refundModalOrder.dueAmount)}` : ' · Lunas'}
+                  </p>
+                </div>
+                <button type="button" onClick={() => setRefundModalOrder(null)} className="text-stone-500 hover:text-stone-900">
+                  <X className="w-4 h-4" />
+                </button>
               </div>
-              <label className="flex items-center gap-2 text-xs text-stone-700">
-                <input
-                  type="checkbox"
-                  checked={restock}
-                  onChange={(e) => setRestock(e.target.checked)}
-                  className="rounded border-stone-300"
-                />
-                Kembalikan stok kopi ke gudang (untuk refund penuh)
-              </label>
-              <div>
-                <label className="block text-xs text-stone-600 mb-1">Alasan Retur</label>
-                <input
-                  type="text"
-                  value={refundReason}
-                  onChange={(e) => setRefundReason(e.target.value)}
-                  className="w-full px-3 py-2 text-xs border border-stone-200 rounded-lg"
-                />
+
+              {/* Per-item return selector */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <label className="text-xs font-semibold text-stone-700">Pilih Barang &amp; Jumlah Retur</label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const allMap: Record<string, number> = {};
+                      refundModalOrder.items.forEach((it) => {
+                        allMap[it.productId] = Math.max(0, it.quantity - (Number(it.returnedQty) || 0));
+                      });
+                      setReturnQtyMap(allMap);
+                      const next = computeReturnSummary(refundModalOrder, allMap);
+                      setRefundAmount(next.itemsRefund || next.maxRefundable);
+                    }}
+                    className="text-[11px] font-semibold text-amber-800 hover:underline"
+                  >
+                    Retur Semua Item
+                  </button>
+                </div>
+                <div className="border border-stone-200 rounded-lg divide-y divide-stone-100">
+                  {refundModalOrder.items.map((it) => {
+                    const already = Number(it.returnedQty) || 0;
+                    const maxQty = Math.max(0, it.quantity - already);
+                    const curQty = Number(returnQtyMap[it.productId]) || 0;
+                    return (
+                      <div key={it.productId} className="p-2.5 flex items-center justify-between gap-2 text-xs">
+                        <div className="min-w-0">
+                          <p className="font-medium text-stone-900 truncate">{it.name}</p>
+                          <p className="text-[11px] text-stone-500">
+                            Dibeli {it.quantity} {it.unitSymbol}
+                            {already > 0 ? ` · Sudah retur ${already}` : ''} · {formatRp(it.unitPrice)}
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            disabled={curQty <= 0}
+                            onClick={() => {
+                              const nextMap = { ...returnQtyMap, [it.productId]: Math.max(0, curQty - 1) };
+                              setReturnQtyMap(nextMap);
+                              setRefundAmount(computeReturnSummary(refundModalOrder, nextMap).itemsRefund);
+                            }}
+                            className="w-7 h-7 rounded border border-stone-200 text-stone-700 hover:bg-stone-100 disabled:opacity-40"
+                          >
+                            -
+                          </button>
+                          <span className="w-8 text-center font-mono font-semibold tabular-nums">{curQty}</span>
+                          <button
+                            type="button"
+                            disabled={curQty >= maxQty}
+                            onClick={() => {
+                              const nextMap = { ...returnQtyMap, [it.productId]: Math.min(maxQty, curQty + 1) };
+                              setReturnQtyMap(nextMap);
+                              setRefundAmount(computeReturnSummary(refundModalOrder, nextMap).itemsRefund);
+                            }}
+                            className="w-7 h-7 rounded border border-stone-200 text-stone-700 hover:bg-stone-100 disabled:opacity-40"
+                          >
+                            +
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
-            </div>
-            <div className="flex justify-end gap-2 pt-2">
-              <button
-                type="button"
-                onClick={() => setRefundModalOrder(null)}
-                className="px-4 py-2 text-xs font-medium border border-stone-200 rounded-lg"
-              >
-                Batal
-              </button>
-              <button
-                type="button"
-                onClick={async () => {
-                  await refundOrder(refundModalOrder, refundAmount, restock, refundReason);
-                  setRefundModalOrder(null);
-                }}
-                className="px-4 py-2 text-xs font-semibold bg-red-700 text-white rounded-lg hover:bg-red-800"
-              >
-                Konfirmasi Refund
-              </button>
+
+              {/* Condition: Damaged/Expired vs Resellable */}
+              <div className="space-y-1.5">
+                <label className="block text-xs font-semibold text-stone-700">Kondisi Barang Retur</label>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setReturnCondition('damaged');
+                      if (!refundReason || refundReason === 'Retur barang layak jual') {
+                        setRefundReason('Retur kemasan rusak / expired');
+                      }
+                    }}
+                    className={`p-2.5 rounded-lg border text-left transition-colors ${
+                      returnCondition === 'damaged'
+                        ? 'bg-red-50 border-red-400 text-red-900'
+                        : 'bg-white border-stone-200 text-stone-700 hover:bg-stone-50'
+                    }`}
+                  >
+                    <p className="font-semibold">Rusak Kemasan / Expired</p>
+                    <p className="text-[11px] opacity-80 mt-0.5">Tidak masuk stok jual; HPP otomatis dicatat rugi di Profit &amp; Loss.</p>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setReturnCondition('resellable');
+                      if (!refundReason || refundReason === 'Retur kemasan rusak / expired') {
+                        setRefundReason('Retur barang layak jual');
+                      }
+                    }}
+                    className={`p-2.5 rounded-lg border text-left transition-colors ${
+                      returnCondition === 'resellable'
+                        ? 'bg-emerald-50 border-emerald-400 text-emerald-900'
+                        : 'bg-white border-stone-200 text-stone-700 hover:bg-stone-50'
+                    }`}
+                  >
+                    <p className="font-semibold">Layak Jual (Restok)</p>
+                    <p className="text-[11px] opacity-80 mt-0.5">Stok kembali bertambah ke gudang tanpa kerugian HPP.</p>
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs text-stone-600 mb-1">
+                    Nominal Potong / Refund (Maks {formatRp(summary.maxRefundable)})
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={summary.maxRefundable}
+                    value={refundAmount}
+                    onChange={(e) => setRefundAmount(Number(e.target.value) || 0)}
+                    className="w-full px-3 py-2 text-sm font-mono border border-stone-200 rounded-lg tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-stone-600 mb-1">Alasan Retur</label>
+                  <input
+                    type="text"
+                    value={refundReason}
+                    onChange={(e) => setRefundReason(e.target.value)}
+                    placeholder="Mis. Kemasan bocor / expired"
+                    className="w-full px-3 py-2 text-xs border border-stone-200 rounded-lg"
+                  />
+                </div>
+              </div>
+
+              {/* Impact Preview */}
+              {effectiveRefund > 0 && (
+                <div className="bg-stone-50 border border-stone-200 rounded-lg p-3 space-y-1 text-xs tabular-nums">
+                  <div className="flex justify-between">
+                    <span className="text-stone-600">Potong Piutang Dagang (1100)</span>
+                    <span className="font-mono font-semibold text-emerald-700">-{formatRp(debtCut)}</span>
+                  </div>
+                  {cashBack > 0 && (
+                    <div className="flex justify-between">
+                      <span className="text-stone-600">Pengembalian Kas (1010)</span>
+                      <span className="font-mono font-semibold text-stone-900">-{formatRp(cashBack)}</span>
+                    </div>
+                  )}
+                  {returnCondition === 'damaged' && estLossCogs > 0 && (
+                    <div className="flex justify-between pt-1 border-t border-stone-200">
+                      <span className="text-red-700 font-medium">Kerugian Rusak/Expired di P&amp;L (6040)</span>
+                      <span className="font-mono font-semibold text-red-700">-{formatRp(estLossCogs)}</span>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setRefundModalOrder(null)}
+                  className="px-4 py-2 text-xs font-medium border border-stone-200 rounded-lg"
+                >
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  disabled={effectiveRefund <= 0}
+                  onClick={async () => {
+                    await refundOrder(
+                      refundModalOrder,
+                      effectiveRefund,
+                      returnCondition === 'resellable',
+                      refundReason,
+                      {
+                        returnCondition,
+                        returnedItems: returnedItemsPayload.length > 0 ? returnedItemsPayload : undefined,
+                      }
+                    );
+                    setRefundModalOrder(null);
+                  }}
+                  className="px-4 py-2 text-xs font-semibold bg-red-700 text-white rounded-lg hover:bg-red-800 disabled:opacity-50"
+                >
+                  Konfirmasi Retur · {formatRp(effectiveRefund)}
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
     </div>
   );
 }

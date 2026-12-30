@@ -184,7 +184,13 @@ interface PosContextValue {
   deleteCoupon: (id: string) => Promise<void>;
   checkoutOrder: (input: CheckoutInput) => Promise<Order | null>;
   recordOrderPayment: (order: Order, method: PaymentMethod, amount: number, note: string) => Promise<void>;
-  refundOrder: (order: Order, refundAmount: number, restock: boolean, reason: string) => Promise<void>;
+  refundOrder: (
+    order: Order,
+    refundAmount: number,
+    restock: boolean,
+    reason: string,
+    options?: { returnCondition?: 'resellable' | 'damaged'; returnedItems?: { productId: string; quantity: number }[] }
+  ) => Promise<void>;
   deleteHeldOrder: (order: Order) => Promise<void>;
   openCashRegister: (input: { name: string; branch: string; openingBalance: number; note: string }) => Promise<void>;
   recordRegisterCashMove: (register: CashRegister, type: 'cash_in' | 'cash_out', amount: number, note: string) => Promise<void>;
@@ -717,16 +723,28 @@ export function PosProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
-  const refundOrder = async (order: Order, refundAmount: number, restock: boolean, reason: string) => {
+  const refundOrder = async (
+    order: Order,
+    refundAmount: number,
+    restock: boolean,
+    reason: string,
+    options?: { returnCondition?: 'resellable' | 'damaged'; returnedItems?: { productId: string; quantity: number }[] }
+  ) => {
     try {
       await apiRequest(`/api/orders/${order.id}/refund`, {
         method: 'POST',
-        body: JSON.stringify({ refundAmount, restock, reason }),
+        body: JSON.stringify({
+          refundAmount,
+          restock,
+          reason,
+          returnCondition: options?.returnCondition ?? (restock ? 'resellable' : 'damaged'),
+          returnedItems: options?.returnedItems,
+        }),
       });
       await refreshBackoffice();
-      notify(`Refund untuk ${order.code} telah diproses.`);
+      notify(`Retur / refund untuk ${order.code} telah diproses.`);
     } catch (err) {
-      handleApiErr(err, 'Gagal memproses refund.');
+      handleApiErr(err, 'Gagal memproses retur / refund.');
     }
   };
 

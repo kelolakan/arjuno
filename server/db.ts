@@ -65,6 +65,7 @@ export const STANDARD_COA_ACCOUNTS = [
   { id: 'acc_6010', code: '6010', name: 'Beban Operasional (Roastery, Listrik & Umum)', accountType: 'Expense', balance: 0 },
   { id: 'acc_6020', code: '6020', name: 'Beban Pengiriman & Logistik', accountType: 'Expense', balance: 0 },
   { id: 'acc_6030', code: '6030', name: 'Beban Gaji & Komisi Sales', accountType: 'Expense', balance: 0 },
+  { id: 'acc_6040', code: '6040', name: 'Beban Kerusakan & Expired (Shrinkage)', accountType: 'Expense', balance: 0 },
 ] as const;
 
 export const STANDARD_TAX_RULES = [
@@ -273,8 +274,8 @@ async function initSchema(): Promise<void> {
 
   // Ensure standard Chart of Accounts (balance = 0) exists on clean production DB
   const accCount = await countDocsRaw('accounts');
+  const nowCoa = nowIso();
   if (accCount === 0) {
-    const now = nowIso();
     for (const acc of STANDARD_COA_ACCOUNTS) {
       await runRaw(
         `INSERT INTO documents (collection, id, data, created_at, updated_at)
@@ -290,8 +291,32 @@ async function initSchema(): Promise<void> {
             accountType: acc.accountType,
             balance: acc.balance,
           }),
-          now,
-          now,
+          nowCoa,
+          nowCoa,
+        ]
+      );
+    }
+  } else {
+    // Ensure 6040 (Shrinkage / Kerusakan & Expired) exists on existing production DBs too
+    const has6040 = await getDocRaw('accounts', 'acc_6040');
+    if (!has6040) {
+      const acc6040 = STANDARD_COA_ACCOUNTS.find((a) => a.id === 'acc_6040')!;
+      await runRaw(
+        `INSERT INTO documents (collection, id, data, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(collection, id) DO NOTHING`,
+        [
+          'accounts',
+          acc6040.id,
+          JSON.stringify({
+            ownerId: 'local',
+            code: acc6040.code,
+            name: acc6040.name,
+            accountType: acc6040.accountType,
+            balance: 0,
+          }),
+          nowCoa,
+          nowCoa,
         ]
       );
     }

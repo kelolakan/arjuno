@@ -80,7 +80,7 @@ export function AccountingView() {
           ))}
         </div>
 
-        {(accounts.length < 12 || taxes.length < 2) && (
+        {(accounts.length < 13 || taxes.length < 2) && (
           <button
             type="button"
             disabled={initingCoa}

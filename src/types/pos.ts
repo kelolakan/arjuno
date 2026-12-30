@@ -196,6 +196,7 @@ export interface OrderItem {
   name: string;
   unitSymbol: string;
   quantity: number;
+  returnedQty?: number;
   unitPrice: number;
   purchasePrice: number;
   discount: number;
@@ -279,7 +280,7 @@ export interface Account extends BaseDoc {
 }
 
 export interface JournalEntry extends BaseDoc {
-  entryType: 'expense' | 'sales_revenue' | 'procurement' | 'debt_payment' | 'cash_adjustment';
+  entryType: 'expense' | 'shrinkage' | 'sales_revenue' | 'procurement' | 'debt_payment' | 'cash_adjustment';
   referenceCode: string;
   debitAccount: string;
   creditAccount: string;
