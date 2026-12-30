@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react';
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { Download } from 'lucide-react';
 import { usePos } from '../context/PosContext';
-import { downloadCSV, formatRp, formatRpCompact } from '../utils/format';
+import { downloadCSV, formatDateTimeID, formatRp, formatRpCompact } from '../utils/format';
 
 export function ReportsView() {
   const { orders, products, expenses } = usePos();
@@ -18,13 +18,26 @@ export function ReportsView() {
     const grossProfit = netRevenue - cogs;
     const grossMarginPct = netRevenue > 0 ? (grossProfit / netRevenue) * 100 : 0;
 
-    const opExpenses = expenses
-      .filter((e) => e.entryType === 'expense')
-      .reduce((s, e) => s + e.amount, 0);
+    const opExpenseEntries = expenses.filter((e) => e.entryType === 'expense');
+    const opExpenses = opExpenseEntries.reduce((s, e) => s + e.amount, 0);
     const shrinkageEntries = expenses.filter((e) => e.entryType === 'shrinkage');
     const shrinkageLoss = shrinkageEntries.reduce((s, e) => s + e.amount, 0);
     const netProfit = grossProfit - opExpenses - shrinkageLoss;
     const totalTaxCollected = valid.reduce((s, o) => s + o.taxAmount, 0);
+
+    const sumByCategory = (rows: typeof expenses) => {
+      const map = new Map<string, { category: string; count: number; total: number }>();
+      rows.forEach((r) => {
+        const key = r.category || 'Lainnya';
+        const curr = map.get(key) || { category: key, count: 0, total: 0 };
+        curr.count += 1;
+        curr.total += r.amount;
+        map.set(key, curr);
+      });
+      return [...map.values()].sort((a, b) => b.total - a.total);
+    };
+    const shrinkageByCategory = sumByCategory(shrinkageEntries);
+    const opExpensesByCategory = sumByCategory(opExpenseEntries);
 
     // Product performance
     const byProd = new Map<string, { sku: string; name: string; qty: number; revenue: number; cogs: number; profit: number }>();
@@ -63,8 +76,12 @@ export function ReportsView() {
       grossProfit,
       grossMarginPct,
       opExpenses,
+      opExpenseEntries,
+      opExpensesByCategory,
       shrinkageLoss,
       shrinkageCount: shrinkageEntries.length,
+      shrinkageEntries,
+      shrinkageByCategory,
       netProfit,
       totalTaxCollected,
       productRows,
@@ -152,53 +169,175 @@ export function ReportsView() {
 
       {/* Tab 1: Profit & Loss */}
       {tab === 'pnl' && (
-        <div className="bg-white border border-stone-200 rounded-xl p-6 max-w-3xl space-y-4">
-          <div className="border-b border-stone-200 pb-3">
-            <h2 className="font-display text-lg font-bold text-stone-900">Profit & Loss Statement (Laporan Laba Rugi)</h2>
-            <p className="text-xs text-stone-500">Rekapitulasi berdasarkan {analytics.validCount} transaksi selesai dan jurnal biaya operasional</p>
+        <div className="space-y-5">
+          <div className="bg-white border border-stone-200 rounded-xl p-6 max-w-3xl space-y-4">
+            <div className="border-b border-stone-200 pb-3">
+              <h2 className="font-display text-lg font-bold text-stone-900">Profit & Loss Statement (Laporan Laba Rugi)</h2>
+              <p className="text-xs text-stone-500">Rekapitulasi berdasarkan {analytics.validCount} transaksi selesai, beban operasional, dan kerugian barang rusak/expired</p>
+            </div>
+            <div className="divide-y divide-stone-100 text-sm tabular-nums">
+              <div className="py-2.5 flex justify-between">
+                <span className="text-stone-700">Gross Sales</span>
+                <span className="font-mono font-medium">{formatRp(analytics.grossSales)}</span>
+              </div>
+              <div className="py-2.5 flex justify-between text-stone-600">
+                <span>Discounts & Promo Coupons</span>
+                <span className="font-mono">-{formatRp(analytics.totalDiscounts)}</span>
+              </div>
+              <div className="py-2.5 flex justify-between text-stone-600">
+                <span>Sales Returns / Refunds</span>
+                <span className="font-mono">-{formatRp(analytics.totalRefunds)}</span>
+              </div>
+              <div className="py-3 flex justify-between font-semibold text-stone-900 bg-stone-50/70 px-3 -mx-3">
+                <span>Net Sales Revenue</span>
+                <span className="font-mono">{formatRp(analytics.netRevenue)}</span>
+              </div>
+              <div className="py-2.5 flex justify-between text-stone-600">
+                <span>COGS (Cost of Goods Sold)</span>
+                <span className="font-mono">-{formatRp(analytics.cogs)}</span>
+              </div>
+              <div className="py-3 flex justify-between font-semibold text-emerald-700">
+                <span>Gross Profit ({analytics.grossMarginPct.toFixed(1)}% Margin)</span>
+                <span className="font-mono">{formatRp(analytics.grossProfit)}</span>
+              </div>
+              <div className="py-2.5 flex justify-between text-stone-600">
+                <span>Operating Expenses ({analytics.opExpenseEntries.length} catatan)</span>
+                <span className="font-mono">-{formatRp(analytics.opExpenses)}</span>
+              </div>
+              <div className="py-2.5 flex justify-between text-red-700">
+                <span>
+                  Kerugian Barang Rusak / Expired (Shrinkage)
+                  {analytics.shrinkageCount > 0 ? ` · ${analytics.shrinkageCount} kejadian` : ''}
+                </span>
+                <span className="font-mono">-{formatRp(analytics.shrinkageLoss)}</span>
+              </div>
+              <div className="py-3.5 flex justify-between text-base font-bold text-stone-900 border-t-2 border-stone-300">
+                <span>Net Profit (Laba Bersih)</span>
+                <span className={`font-mono ${analytics.netProfit >= 0 ? 'text-emerald-700' : 'text-red-700'}`}>
+                  {formatRp(analytics.netProfit)}
+                </span>
+              </div>
+            </div>
           </div>
-          <div className="divide-y divide-stone-100 text-sm tabular-nums">
-            <div className="py-2.5 flex justify-between">
-              <span className="text-stone-700">Gross Sales</span>
-              <span className="font-mono font-medium">{formatRp(analytics.grossSales)}</span>
+
+          {/* Rincian Kerugian Barang Rusak / Expired */}
+          <div className="bg-white border border-stone-200 rounded-xl overflow-hidden">
+            <div className="p-5 border-b border-stone-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h3 className="font-display text-base font-bold text-stone-900">
+                  Rincian Kerugian Barang Rusak / Expired (Akun 6040)
+                </h3>
+                <p className="text-xs text-stone-500">
+                  Detail sumber kerugian dari retur barang rusak/expired (dibuang) maupun write-off stok gudang
+                </p>
+              </div>
+              {analytics.shrinkageByCategory.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {analytics.shrinkageByCategory.map((c) => (
+                    <span
+                      key={c.category}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium bg-red-50 text-red-800 border border-red-200 rounded-md tabular-nums"
+                    >
+                      <span>{c.category} ({c.count})</span>
+                      <strong className="font-mono">{formatRp(c.total)}</strong>
+                    </span>
+                  ))}
+                </div>
+              )}
             </div>
-            <div className="py-2.5 flex justify-between text-stone-600">
-              <span>Discounts & Promo Coupons</span>
-              <span className="font-mono">-{formatRp(analytics.totalDiscounts)}</span>
+            {analytics.shrinkageEntries.length === 0 ? (
+              <div className="p-6 text-xs text-stone-500">
+                Belum ada catatan kerugian barang rusak atau expired.
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-stone-200 bg-stone-50/70 text-xs text-stone-500">
+                      <th className="py-2.5 px-4 font-medium">Tanggal</th>
+                      <th className="py-2.5 px-4 font-medium">Ref</th>
+                      <th className="py-2.5 px-4 font-medium">Sumber / Kategori</th>
+                      <th className="py-2.5 px-4 font-medium">Keterangan &amp; Alasan</th>
+                      <th className="py-2.5 px-4 font-medium">Dicatat Oleh</th>
+                      <th className="py-2.5 px-4 font-medium text-right">Nilai Rugi (HPP)</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-stone-100 text-xs tabular-nums">
+                    {analytics.shrinkageEntries.map((e) => (
+                      <tr key={e.id} className="hover:bg-stone-50/60">
+                        <td className="py-2.5 px-4 text-stone-500 whitespace-nowrap">{formatDateTimeID(e.createdAt)}</td>
+                        <td className="py-2.5 px-4 font-mono text-stone-700 whitespace-nowrap">{e.referenceCode || '-'}</td>
+                        <td className="py-2.5 px-4 font-medium text-red-800 whitespace-nowrap">{e.category}</td>
+                        <td className="py-2.5 px-4 text-stone-700">{e.description}</td>
+                        <td className="py-2.5 px-4 text-stone-500 whitespace-nowrap">{e.recordedBy || '-'}</td>
+                        <td className="py-2.5 px-4 text-right font-mono font-semibold text-red-700 whitespace-nowrap">
+                          -{formatRp(e.amount)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          {/* Rincian Beban Operasional (termasuk biaya perbaikan kemasan / repackaging, listrik, logistik) */}
+          <div className="bg-white border border-stone-200 rounded-xl overflow-hidden">
+            <div className="p-5 border-b border-stone-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h3 className="font-display text-base font-bold text-stone-900">
+                  Rincian Beban Operasional (Operating Expenses)
+                </h3>
+                <p className="text-xs text-stone-500">
+                  Termasuk biaya listrik/roastery, pengiriman, gaji/komisi, maupun biaya perbaikan kemasan (repackaging)
+                </p>
+              </div>
+              {analytics.opExpensesByCategory.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {analytics.opExpensesByCategory.map((c) => (
+                    <span
+                      key={c.category}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium bg-amber-50 text-amber-900 border border-amber-200 rounded-md tabular-nums"
+                    >
+                      <span>{c.category} ({c.count})</span>
+                      <strong className="font-mono">{formatRp(c.total)}</strong>
+                    </span>
+                  ))}
+                </div>
+              )}
             </div>
-            <div className="py-2.5 flex justify-between text-stone-600">
-              <span>Sales Returns / Refunds</span>
-              <span className="font-mono">-{formatRp(analytics.totalRefunds)}</span>
-            </div>
-            <div className="py-3 flex justify-between font-semibold text-stone-900 bg-stone-50/70 px-3 -mx-3">
-              <span>Net Sales Revenue</span>
-              <span className="font-mono">{formatRp(analytics.netRevenue)}</span>
-            </div>
-            <div className="py-2.5 flex justify-between text-stone-600">
-              <span>COGS (Cost of Goods Sold)</span>
-              <span className="font-mono">-{formatRp(analytics.cogs)}</span>
-            </div>
-            <div className="py-3 flex justify-between font-semibold text-emerald-700">
-              <span>Gross Profit ({analytics.grossMarginPct.toFixed(1)}% Margin)</span>
-              <span className="font-mono">{formatRp(analytics.grossProfit)}</span>
-            </div>
-            <div className="py-2.5 flex justify-between text-stone-600">
-              <span>Operating Expenses</span>
-              <span className="font-mono">-{formatRp(analytics.opExpenses)}</span>
-            </div>
-            <div className="py-2.5 flex justify-between text-red-700">
-              <span>
-                Kerugian Barang Rusak / Expired (Shrinkage)
-                {analytics.shrinkageCount > 0 ? ` · ${analytics.shrinkageCount} kejadian` : ''}
-              </span>
-              <span className="font-mono">-{formatRp(analytics.shrinkageLoss)}</span>
-            </div>
-            <div className="py-3.5 flex justify-between text-base font-bold text-stone-900 border-t-2 border-stone-300">
-              <span>Net Profit (Laba Bersih)</span>
-              <span className={`font-mono ${analytics.netProfit >= 0 ? 'text-emerald-700' : 'text-red-700'}`}>
-                {formatRp(analytics.netProfit)}
-              </span>
-            </div>
+            {analytics.opExpenseEntries.length === 0 ? (
+              <div className="p-6 text-xs text-stone-500">
+                Belum ada catatan beban operasional. Catat biaya baru (mis. perbaikan kemasan, listrik, logistik) di menu Akuntansi &amp; Pajak.
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-stone-200 bg-stone-50/70 text-xs text-stone-500">
+                      <th className="py-2.5 px-4 font-medium">Tanggal</th>
+                      <th className="py-2.5 px-4 font-medium">Kategori Biaya</th>
+                      <th className="py-2.5 px-4 font-medium">Keterangan</th>
+                      <th className="py-2.5 px-4 font-medium">Metode</th>
+                      <th className="py-2.5 px-4 font-medium text-right">Nominal</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-stone-100 text-xs tabular-nums">
+                    {analytics.opExpenseEntries.map((e) => (
+                      <tr key={e.id} className="hover:bg-stone-50/60">
+                        <td className="py-2.5 px-4 text-stone-500 whitespace-nowrap">{formatDateTimeID(e.createdAt)}</td>
+                        <td className="py-2.5 px-4 font-medium text-stone-900 whitespace-nowrap">{e.category}</td>
+                        <td className="py-2.5 px-4 text-stone-700">{e.description}</td>
+                        <td className="py-2.5 px-4 text-stone-500 whitespace-nowrap">{e.paymentMethod || '-'}</td>
+                        <td className="py-2.5 px-4 text-right font-mono font-semibold text-amber-800 whitespace-nowrap">
+                          -{formatRp(e.amount)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
         </div>
       )}
